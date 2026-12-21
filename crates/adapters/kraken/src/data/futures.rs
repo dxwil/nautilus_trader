@@ -70,7 +70,9 @@ use tokio_util::sync::CancellationToken;
 use super::apply_instrument_definitions;
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
-    common::{consts::KRAKEN_VENUE, lookup_instrument_in_snapshot},
+    common::{
+        consts::KRAKEN_VENUE, lookup_instrument_in_snapshot, parse::ensure_supported_bar_price_type,
+    },
     config::KrakenDataClientConfig,
     http::{
         KrakenFuturesHttpClient, futures::client::KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND,
@@ -101,7 +103,7 @@ pub struct KrakenFuturesDataClient {
     config: KrakenDataClientConfig,
     http: KrakenFuturesHttpClient,
     ws: KrakenFuturesWebSocketClient,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -167,7 +169,7 @@ impl KrakenFuturesDataClient {
             config,
             http,
             ws,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token,
             session_tasks,
             command_tasks,
@@ -315,7 +317,7 @@ impl KrakenFuturesDataClient {
         self.book_sync.lock().clear();
         let ws_result = self.ws.close().await;
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         tasks_result?;
         Ok(ws_result?)
     }
@@ -796,7 +798,7 @@ impl DataClient for KrakenFuturesDataClient {
         self.command_tasks.begin_shutdown();
         self.book_sync.lock().clear();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -807,7 +809,7 @@ impl DataClient for KrakenFuturesDataClient {
         self.command_tasks.begin_shutdown();
         self.book_sync.lock().clear();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.instruments.store(ahash::AHashMap::new());
 
@@ -824,7 +826,7 @@ impl DataClient for KrakenFuturesDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -883,7 +885,7 @@ impl DataClient for KrakenFuturesDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!(
             "Connected: client_id={}, product_type=Futures",
             self.client_id
@@ -897,7 +899,7 @@ impl DataClient for KrakenFuturesDataClient {
         self.last_quotes.clear();
         self.quote_instruments.store(ahash::AHashSet::new());
         self.book_instruments.store(ahash::AHashSet::new());
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
@@ -1035,6 +1037,8 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             log::warn!(
                 "Cannot subscribe to {bar_type} bars: Kraken Futures does not support EXTERNAL bar streaming",
             );
@@ -1330,6 +1334,7 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_bar_price_type(bar_type)?;
 
         let http = self.http.clone();
         let sender = self.data_sender.clone();

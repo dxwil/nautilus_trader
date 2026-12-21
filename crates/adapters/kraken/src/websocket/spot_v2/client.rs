@@ -68,7 +68,7 @@ use crate::{
             KRAKEN_RATE_LIMIT_KEY_ORDER, KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION,
             KRAKEN_SPOT_WS_ORDER_QUOTA, KRAKEN_SPOT_WS_SUBSCRIPTION_QUOTA,
         },
-        parse::normalize_spot_symbol,
+        parse::{ensure_supported_bar_price_type, normalize_spot_symbol},
     },
     config::KrakenDataClientConfig,
     http::{KrakenSpotHttpClient, spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND},
@@ -1757,10 +1757,13 @@ impl KrakenSpotWebSocketClient {
             .await
     }
 
+    /// Subscribes to execution updates, asking for the open-orders snapshot when `snap_orders` is
+    /// set. The subscription replayed after a reconnect always asks for it.
     pub(crate) async fn subscribe_executions_for_reconciliation(
         &self,
+        snap_orders: bool,
     ) -> Result<(), KrakenWsError> {
-        self.subscribe_executions_with_replay(false, false, true)
+        self.subscribe_executions_with_replay(snap_orders, false, true)
             .await
     }
 
@@ -2214,6 +2217,9 @@ fn to_ws_v2_symbol(symbol: Ustr) -> Ustr {
 
 fn bar_type_to_ws_interval(bar_type: BarType) -> Result<u32, KrakenWsError> {
     const VALID_INTERVALS: [u32; 9] = [1, 5, 15, 30, 60, 240, 1440, 10080, 21600];
+
+    ensure_supported_bar_price_type(bar_type)
+        .map_err(|e| KrakenWsError::SubscriptionError(e.to_string()))?;
 
     let spec = bar_type.spec();
     let step = spec.step.get() as u32;

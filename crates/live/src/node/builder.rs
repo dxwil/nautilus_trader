@@ -39,8 +39,6 @@ use nautilus_model::identifiers::{ClientId, TraderId, Venue};
 use nautilus_portfolio::config::PortfolioConfig;
 #[cfg(feature = "streaming")]
 use nautilus_system::config::StreamingConfig;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
 use nautilus_system::{
     clock_factory::ClockFactory,
     event_store::{EventStoreFactory, KernelEventStore},
@@ -151,22 +149,7 @@ impl LiveNodeBuilder {
             ..Default::default()
         };
 
-        Ok(Self {
-            name: "LiveNode".to_string(),
-            config,
-            data_client_factories: HashMap::new(),
-            exec_client_factories: HashMap::new(),
-            data_client_configs: HashMap::new(),
-            exec_client_configs: HashMap::new(),
-            data_client_routing: HashMap::new(),
-            exec_client_routing: HashMap::new(),
-            event_store_factory: None,
-            clock_factory: None,
-            cache_database_factory: None,
-            external_msgbus_factory: None,
-            external_msgbus_egress: None,
-            external_msgbus_ingress: None,
-        })
+        Ok(Self::from_validated_config(config))
     }
 
     /// Creates a new [`LiveNodeBuilder`] from an existing [`LiveNodeConfig`].
@@ -177,7 +160,11 @@ impl LiveNodeBuilder {
     pub fn from_config(config: LiveNodeConfig) -> anyhow::Result<Self> {
         validate_live_environment(config.environment)?;
 
-        Ok(Self {
+        Ok(Self::from_validated_config(config))
+    }
+
+    fn from_validated_config(config: LiveNodeConfig) -> Self {
+        Self {
             name: "LiveNode".to_string(),
             config,
             data_client_factories: HashMap::new(),
@@ -192,7 +179,7 @@ impl LiveNodeBuilder {
             external_msgbus_factory: None,
             external_msgbus_egress: None,
             external_msgbus_ingress: None,
-        })
+        }
     }
 
     /// Returns the name for the node.
@@ -612,18 +599,7 @@ impl LiveNodeBuilder {
                 .with_event_store_factory(self.event_store_factory.take()),
         )?;
 
-        #[cfg(feature = "python")]
-        if let Some(controller) = self.config.controller.as_ref() {
-            Trader::add_controller_from_importable_config(&kernel.trader, controller)?;
-        }
-
-        #[cfg(not(feature = "python"))]
-        if let Some(controller) = self.config.controller.as_ref() {
-            anyhow::bail!(
-                "LiveNodeConfig.controller for importable controller '{}' requires the python feature",
-                controller.controller_path
-            );
-        }
+        LiveNode::register_configured_controller(&kernel, &self.config)?;
 
         let (external_egress, external_ingress) = self.create_external_msgbus(&kernel)?;
         if let Some(external_egress) = external_egress {
@@ -652,7 +628,7 @@ impl LiveNodeBuilder {
             );
         }
 
-        let mut node = LiveNode::new_from_builder(
+        let mut node = LiveNode::from_parts(
             kernel,
             runner,
             self.config.clone(),
@@ -660,7 +636,6 @@ impl LiveNodeBuilder {
             exec_manager,
             exec_clients,
             socket_registry,
-            None,
             external_ingress,
             Rc::clone(process_owner),
         );
@@ -925,14 +900,51 @@ impl ExternalMessageBusIngress {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     use nautilus_common::enums::Environment;
+    use nautilus_core::UUID4;
     use nautilus_model::identifiers::TraderId;
     use nautilus_trading::ImportableControllerConfig;
     use rstest::rstest;
 
-    use super::LiveNodeBuilder;
+    use super::{LiveNode, LiveNodeBuilder, LiveNodeConfig};
+
+    #[rstest]
+    fn test_builder_preserves_node_config() {
+        let instance_id = UUID4::new();
+        let builder = LiveNode::builder(TraderId::from("TRADER-001"), Environment::Live)
+            .unwrap()
+            .with_name("TestNode")
+            .with_instance_id(instance_id)
+            .with_load_state(false)
+            .with_save_state(true)
+            .with_timeout_connection_secs(30)
+            .with_timeout_reconciliation_secs(60)
+            .with_reconciliation(false)
+            .with_reconciliation_lookback_mins(120)
+            .with_timeout_portfolio_secs(15)
+            .with_timeout_disconnection_secs(5)
+            .with_delay_post_stop_secs(3);
+
+        assert_eq!(builder.name(), "TestNode");
+
+        let node = builder.build().unwrap();
+
+        assert_eq!(node.instance_id(), instance_id);
+        assert!(!node.config.load_state);
+        assert!(node.config.save_state);
+        assert!(!node.config.exec_engine.reconciliation);
+        assert_eq!(
+            node.config.exec_engine.reconciliation_lookback_mins,
+            Some(120)
+        );
+        assert_eq!(node.config.timeout_disconnection, Duration::from_secs(5));
+        assert_eq!(node.config.delay_post_stop, Duration::from_secs(3));
+        assert_eq!(node.config.timeout_connection, Duration::from_secs(30));
+        assert_eq!(node.config.timeout_reconciliation, Duration::from_secs(60));
+        assert_eq!(node.config.timeout_portfolio, Duration::from_secs(15));
+    }
 
     #[rstest]
     fn test_with_controller_sets_config_controller() {
@@ -947,5 +959,32 @@ mod tests {
             .with_controller(controller);
 
         assert!(builder.config.controller.is_some());
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::builder(true)]
+    fn test_build_rejects_invalid_importable_controller(#[case] use_builder: bool) {
+        let config = LiveNodeConfig {
+            controller: Some(ImportableControllerConfig {
+                controller_path: "InvalidControllerPath".to_string(),
+                config_path: "module:ControllerConfig".to_string(),
+                config: HashMap::new(),
+            }),
+            ..Default::default()
+        };
+
+        let result = if use_builder {
+            LiveNodeBuilder::from_config(config).unwrap().build()
+        } else {
+            LiveNode::build("DirectNode".to_string(), Some(config))
+        };
+
+        #[cfg(feature = "python")]
+        let expected = "actor_path must be in format 'module.path:ClassName'";
+        #[cfg(not(feature = "python"))]
+        let expected = "LiveNodeConfig.controller for importable controller 'InvalidControllerPath' requires the python feature";
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
     }
 }

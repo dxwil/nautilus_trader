@@ -37,7 +37,7 @@ use nautilus_model::{
     data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick},
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookType, MarketStatusAction, OrderSide,
-        OrderType, TimeInForce,
+        OrderType, PriceType, TimeInForce,
     },
     events::{AccountState, OrderDeniedReason},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
@@ -102,7 +102,8 @@ use crate::{
             BinanceSide, BinanceTimeInForce, BinanceWorkingType,
         },
         http::{
-            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope, sha256,
+            BinanceHttpBackoff, BinanceHttpEndpointScope as BinanceFuturesEndpointScope,
+            BinanceHttpRateLimitKeys, sha256,
         },
         http_weights::request_weight_futures,
         instruments::BinanceInstrumentSelector,
@@ -229,7 +230,7 @@ impl BinanceRawFuturesHttpClient {
         };
 
         let backoff = BinanceHttpBackoff::new(
-            product_type,
+            BinanceProductType::UsdM,
             environment,
             base_url_override.as_deref(),
             proxy_url.as_deref(),
@@ -534,7 +535,9 @@ impl BinanceRawFuturesHttpClient {
 
         let encoded_batch = Self::percent_encode(&batch_json);
         let keys = self.rate_limit_keys(&method, path, "", use_order_quota);
-        self.backoff
+
+        if !self
+            .backoff
             .admit(
                 &self.client,
                 keys,
@@ -542,7 +545,10 @@ impl BinanceRawFuturesHttpClient {
                 method == Method::GET && self.command_order_quota.is_none(),
             )
             .await
-            .map_err(|()| BinanceFuturesHttpError::RateLimitBlocked)?;
+            .map_err(|e| BinanceFuturesHttpError::ValidationError(e.to_string()))?
+        {
+            return Err(BinanceFuturesHttpError::RateLimitBlocked);
+        }
 
         let timestamp = Timestamp::now().as_millisecond();
         let mut query = format!("batchOrders={encoded_batch}&timestamp={timestamp}");
@@ -701,7 +707,9 @@ impl BinanceRawFuturesHttpClient {
         };
 
         let keys = self.rate_limit_keys(&method, path, &query, use_order_quota);
-        self.backoff
+
+        if !self
+            .backoff
             .admit(
                 &self.client,
                 keys,
@@ -709,7 +717,10 @@ impl BinanceRawFuturesHttpClient {
                 method == Method::GET && self.command_order_quota.is_none(),
             )
             .await
-            .map_err(|()| BinanceFuturesHttpError::RateLimitBlocked)?;
+            .map_err(|e| BinanceFuturesHttpError::ValidationError(e.to_string()))?
+        {
+            return Err(BinanceFuturesHttpError::RateLimitBlocked);
+        }
 
         if let Some(permit) = permit {
             permit.commit();
@@ -789,20 +800,25 @@ impl BinanceRawFuturesHttpClient {
         path: &str,
         query: &str,
         use_orders: bool,
-    ) -> Vec<Ustr> {
+    ) -> BinanceHttpRateLimitKeys {
         let weight =
             request_weight_futures(method, path, query, self.api_path == BINANCE_DAPI_PATH);
-        let mut keys = vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY); weight as usize];
-        if use_orders {
-            keys.extend(self.order_rate_keys.iter().map(|key| Ustr::from(key)));
-        }
+
+        let mut keys = BinanceHttpRateLimitKeys::new(
+            BINANCE_GLOBAL_RATE_KEY,
+            weight,
+            &self.order_rate_keys,
+            u32::from(use_orders),
+        );
 
         if self.api_path == BINANCE_FAPI_PATH {
             let path = path.trim_start_matches('/');
             match path.strip_prefix("fapi/v1/").unwrap_or(path) {
-                "fundingRate" | "fundingInfo" => keys.push(Ustr::from(BINANCE_FUNDING_RATE_KEY)),
+                "fundingRate" | "fundingInfo" => {
+                    keys.pacing.push(Ustr::from(BINANCE_FUNDING_RATE_KEY));
+                }
                 "futures/data/openInterestHist" => {
-                    keys.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
+                    keys.pacing.push(Ustr::from(BINANCE_OPEN_INTEREST_RATE_KEY));
                 }
                 _ => {}
             }
@@ -1686,8 +1702,8 @@ impl BinanceRawFuturesHttpClient {
 
     /// Submits a new algo order (conditional order).
     ///
-    /// Algo orders include STOP_MARKET, STOP (stop-limit), TAKE_PROFIT, TAKE_PROFIT_MARKET,
-    /// and TRAILING_STOP_MARKET order types.
+    /// Algo orders include `STOP_MARKET`, STOP (stop-limit), `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`,
+    /// and `TRAILING_STOP_MARKET` order types.
     ///
     /// # Errors
     ///
@@ -2020,7 +2036,7 @@ impl BinanceFuturesHttpClient {
         self
     }
 
-    /// Returns the product type (UsdM or CoinM).
+    /// Returns the product type (`UsdM` or `CoinM`).
     #[must_use]
     pub const fn product_type(&self) -> BinanceProductType {
         self.product_type
@@ -2074,7 +2090,7 @@ impl BinanceFuturesHttpClient {
         self.inner.has_credentials()
     }
 
-    /// Replaces the raw instrument metadata after a complete catalog fetch.
+    /// Replaces the raw instrument cache after a complete fetch.
     fn replace_instruments(
         &self,
         instruments: Vec<(Ustr, BinanceFuturesInstrument)>,
@@ -2084,21 +2100,21 @@ impl BinanceFuturesHttpClient {
             instrument.precisions()?;
             if instrument.symbol() != symbol {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Binance Futures catalog key {symbol} does not match instrument symbol {}",
+                    "Binance Futures instrument cache key {symbol} does not match symbol {}",
                     instrument.symbol()
                 )));
             }
             let expected_id = format_instrument_id(&symbol, self.product_type);
             if instrument.id() != expected_id {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Binance Futures catalog instrument ID {} does not match expected ID {expected_id}",
+                    "Binance Futures instrument ID {} does not match expected ID {expected_id}",
                     instrument.id()
                 )));
             }
 
             if snapshot.insert(symbol, instrument).is_some() {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Duplicate Binance Futures catalog symbol {symbol}"
+                    "Duplicate Binance Futures instrument symbol {symbol}"
                 )));
             }
         }
@@ -2276,7 +2292,7 @@ impl BinanceFuturesHttpClient {
             .await
     }
 
-    /// Fetches, selects, and parses the configured instrument catalog.
+    /// Fetches exchange metadata and parses instruments selected by the provider configuration.
     ///
     /// Non-trading symbols are skipped with a debug log unless explicitly
     /// selected via `load_ids` or the `symbols` filter.
@@ -2286,7 +2302,7 @@ impl BinanceFuturesHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if configuration or the catalog request is invalid.
+    /// Returns an error if the configuration or instrument request is invalid.
     pub async fn request_instruments_with_config(
         &self,
         config: &BinanceInstrumentProviderConfig,
@@ -2925,8 +2941,8 @@ impl BinanceFuturesHttpClient {
     /// Submits an algo order (conditional order) to the Binance Algo Service.
     ///
     /// As of 2025-12-09, Binance migrated conditional order types to the Algo Service API.
-    /// This method handles StopMarket, StopLimit, MarketIfTouched, LimitIfTouched,
-    /// and TrailingStopMarket orders.
+    /// This method handles `StopMarket`, `StopLimit`, `MarketIfTouched`, `LimitIfTouched`,
+    /// and `TrailingStopMarket` orders.
     ///
     /// # Errors
     ///
@@ -3073,7 +3089,7 @@ impl BinanceFuturesHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Neither venue_order_id nor client_order_id is provided.
+    /// - Neither `venue_order_id` nor `client_order_id` is provided.
     /// - The instrument is not cached.
     /// - The request fails.
     #[expect(clippy::too_many_arguments)]
@@ -3086,6 +3102,31 @@ impl BinanceFuturesHttpClient {
         order_side: OrderSide,
         quantity: Quantity,
         price: Price,
+    ) -> anyhow::Result<OrderStatusReport> {
+        self.modify_order_with_reduce_only(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            client_order_id,
+            order_side,
+            quantity,
+            price,
+            false,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn modify_order_with_reduce_only(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        order_side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        reduce_only: bool,
     ) -> anyhow::Result<OrderStatusReport> {
         anyhow::ensure!(
             venue_order_id.is_some() || client_order_id.is_some(),
@@ -3110,6 +3151,8 @@ impl BinanceFuturesHttpClient {
             side: binance_side,
             quantity: quantity.to_string(),
             price: price.to_string(),
+            reduce_only: (reduce_only && self.product_type == BinanceProductType::UsdM)
+                .then(|| "true".to_string()),
             recv_window: None,
         };
 
@@ -3147,7 +3190,7 @@ impl BinanceFuturesHttpClient {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Neither venue_order_id nor client_order_id is provided.
+    /// - Neither `venue_order_id` nor `client_order_id` is provided.
     /// - The request fails.
     pub async fn cancel_order(
         &self,
@@ -3302,7 +3345,7 @@ impl BinanceFuturesHttpClient {
         self.inner.query_open_algo_orders(&params).await
     }
 
-    /// Queries a single algo order by client_order_id.
+    /// Queries a single algo order by `client_order_id`.
     ///
     /// # Errors
     ///
@@ -3758,6 +3801,12 @@ impl BinanceFuturesHttpClient {
         );
 
         let spec = bar_type.spec();
+        anyhow::ensure!(
+            !matches!(spec.price_type, PriceType::Mark | PriceType::Index),
+            "Binance Futures trade klines do not support {} bars",
+            spec.price_type
+        );
+
         let step = spec.step.get();
         let interval = match spec.aggregation {
             BarAggregation::Second => {
@@ -4260,6 +4309,29 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let error = create_test_client()
+            .request_bars(
+                BarType::from(
+                    format!("BTCUSDT-PERP.BINANCE-1-MINUTE-{price_type}-EXTERNAL").as_str(),
+                ),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("Binance Futures trade klines do not support {price_type} bars")
+        );
+    }
     use crate::common::{enums::BinanceTradingStatus, failure::classify_futures_http_failure};
 
     #[rstest]
@@ -4762,7 +4834,7 @@ mod tests {
         ));
         assert_eq!(ip_available, Ok(()));
         assert_eq!(
-            client.rate_limit_keys(&Method::GET, path, "", false),
+            client.rate_limit_keys(&Method::GET, path, "", false).pacing,
             vec![Ustr::from(key)]
         );
     }
@@ -5370,11 +5442,15 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            client.rate_limit_keys(&Method::GET, "time", "", false),
+            client
+                .rate_limit_keys(&Method::GET, "time", "", false)
+                .pacing,
             vec![Ustr::from(BINANCE_GLOBAL_RATE_KEY)]
         );
         assert_eq!(
-            client.rate_limit_keys(&Method::DELETE, "order", "", true),
+            client
+                .rate_limit_keys(&Method::DELETE, "order", "", true)
+                .pacing,
             vec![
                 Ustr::from(BINANCE_GLOBAL_RATE_KEY),
                 Ustr::from("binance:orders:10:Second"),

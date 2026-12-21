@@ -85,9 +85,11 @@ impl TargetOrderAuthority {
         let client_order_id = self.client_order_id.with_context(|| {
             format!("venue order {venue_order_id} has no known client association")
         })?;
+
         let cached_order = self.cached_order.as_ref().with_context(|| {
             format!("client-bound order report requires cached order {client_order_id}")
         })?;
+
         anyhow::ensure!(
             cached_order.order_type() == OrderType::Limit && !cached_order.is_quote_quantity(),
             "client-bound Polymarket reports require a cached base-denominated Limit order",
@@ -186,6 +188,7 @@ impl PolymarketExecutionClient {
                         .is_empty(),
                     "pending Polymarket modification requires inline order reconciliation"
                 );
+
                 {
                     let dispatch = state.ws_dispatch_state.lock();
                     reports.retain(|report| {
@@ -286,6 +289,7 @@ impl PolymarketExecutionClient {
             .funder
             .as_deref()
             .unwrap_or(&self.secrets.address);
+
         FillContext {
             signer_type,
             account_id: self.core.account_id,
@@ -437,6 +441,7 @@ impl PolymarketExecutionClient {
 
         let instrument_id = cmd.instrument_id;
         let client_order_id = cmd.client_order_id;
+
         let authority = match self.resolve_target_order_authority(
             Some(client_order_id),
             venue_order_id,
@@ -448,6 +453,7 @@ impl PolymarketExecutionClient {
                 return;
             }
         };
+
         let cached_order = match authority.require_cached_base_limit(venue_order_id) {
             Ok(order) => order.clone(),
             Err(e) => {
@@ -455,13 +461,16 @@ impl PolymarketExecutionClient {
                 return;
             }
         };
+
         let account_id = self.core.account_id;
+
         let Some(instrument) = self.core.cache().instrument(&instrument_id).cloned() else {
             log::warn!(
                 "Cannot query order {client_order_id}: instrument {instrument_id} not cached"
             );
             return;
         };
+
         let size_prec = instrument.size_precision();
         let venue_order_id_str = venue_order_id.to_string();
 
@@ -496,7 +505,6 @@ impl PolymarketExecutionClient {
         self.spawn_task("query_order", async move {
             let recovering_submit = cached_order.ts_accepted().is_none()
                 && pending_submits.client_order_id(&venue_order_id) == Some(client_order_id);
-
             if !recovering_submit {
                 settlement.ensure_order_resolved(&venue_order_id, "QueryOrder")?;
             }
@@ -709,6 +717,7 @@ impl PolymarketExecutionClient {
             .collect_orders(cmd, &pending_promotions)
             .await?;
         let ctx = self.fill_context();
+
         let collection_load_ids = if cmd.instrument_id.is_some() {
             None
         } else {
@@ -723,6 +732,7 @@ impl PolymarketExecutionClient {
                 .ws_dispatch_state
                 .lock()
                 .pending_modify_promotion(report.venue_order_id);
+
             let Some(promotion) = promotion else {
                 continue;
             };
@@ -845,6 +855,7 @@ impl PolymarketExecutionClient {
                 .unwrap_or_else(|| Quantity::zero(report.quantity.precision));
             report.filled_qty > cached_filled
         });
+
         let confirmed_fills = if needs_confirmed_fills {
             match self
                 .http_client
@@ -947,7 +958,6 @@ impl PolymarketExecutionClient {
 
             let cached_orders = super::reconciliation::cached_order_scopes(&cache, self.core.venue);
             let mut retained_trade_ids: AHashMap<InstrumentId, AHashSet<TradeId>> = AHashMap::new();
-
             for position in cache.positions_open(
                 Some(&self.core.venue),
                 None,
@@ -981,6 +991,7 @@ impl PolymarketExecutionClient {
 
     fn report_client(&self) -> PolymarketReportClient {
         self.flush_pending_instruments();
+
         PolymarketReportClient {
             clock: self.clock,
             account_id: self.core.account_id,
@@ -1017,7 +1028,7 @@ struct PolymarketReportClient {
     account_id: AccountId,
     http_client: PolymarketClobHttpClient,
     data_api_client: PolymarketDataApiHttpClient,
-    token_instruments: Arc<AtomicMap<Ustr, InstrumentAny>>,
+    token_instruments: Arc<AtomicMap<Ustr, Arc<InstrumentAny>>>,
     signer_type: PolymarketSignerType,
     user_address: String,
     api_key: SecretString,
@@ -1120,6 +1131,7 @@ impl PolymarketReportClient {
             });
 
         venue_order_ids.push(request.venue_order_id);
+
         let trade_ids = trades
             .iter()
             .filter(|trade| {
@@ -1489,8 +1501,6 @@ impl ReportState {
         let cached = resolved_client_order_id
             .and_then(|id| self.core.cache().order_owned(&id))
             .or_else(|| authority.cached_order.clone());
-        let cached_price = cached.as_ref().and_then(Order::price);
-
         let awaits_application = order_status_scope_awaits_application(
             &self.settlement,
             &[],
@@ -1504,38 +1514,57 @@ impl ReportState {
             .as_ref()
             .is_some_and(|order| self.settlement.order_status_keeps_cached_fill(order));
 
-        if collected.has_pending_target || awaits_application || keeps_cached_fill {
-            let Some(cached) = cached.as_ref() else {
+        let unsettled = collected.has_pending_target || awaits_application || keeps_cached_fill;
+
+        let Some(cached_order) = cached.as_ref() else {
+            if unsettled {
                 log::debug!(
                     "Order {venue_order_id} has unsettled trades but no cached order; deferring recovery"
                 );
-                return Ok(None);
-            };
+            } else if order_fills.is_empty() {
+                log::debug!(
+                    "Order {venue_order_id} not active at venue, no trades found, and no cached order; nothing to recover"
+                );
+            } else {
+                log::debug!(
+                    "Order {venue_order_id} has trades but no cached order; deferring to engine"
+                );
+            }
 
-            let order_status = order_status_recovery_status(
-                cached.status(),
-                cached.filled_qty().is_zero(),
-                keeps_cached_fill,
-            );
+            return Ok(None);
+        };
 
+        let quantity = cached_order.quantity();
+
+        let build_report = |order_status, filled_qty, ts_event| {
             let mut report = OrderStatusReport::new(
                 self.core.account_id,
                 instrument_id,
                 resolved_client_order_id,
                 venue_order_id,
-                cached.order_side().into(),
-                cached.order_type(),
-                cached.time_in_force(),
+                cached_order.order_side().into(),
+                cached_order.order_type(),
+                cached_order.time_in_force(),
                 order_status,
-                cached.quantity(),
-                cached.filled_qty(),
-                ts_init,
-                ts_init,
+                quantity,
+                filled_qty,
+                ts_event,
+                ts_event,
                 ts_init,
                 None,
             );
-            report.price = cached_price;
 
+            report.price = cached_order.price();
+            report
+        };
+
+        if unsettled {
+            let order_status = order_status_recovery_status(
+                cached_order.status(),
+                cached_order.filled_qty().is_zero(),
+                keeps_cached_fill,
+            );
+            let report = build_report(order_status, cached_order.filled_qty(), ts_init);
             log::debug!(
                 "Order {venue_order_id} has unsettled trades; reporting non-terminal {order_status}"
             );
@@ -1543,14 +1572,7 @@ impl ReportState {
         }
 
         if order_fills.is_empty() {
-            let Some(cached) = cached.as_ref() else {
-                log::debug!(
-                    "Order {venue_order_id} not active at venue, no trades found, and no cached order; nothing to recover"
-                );
-                return Ok(None);
-            };
-
-            if cached.ts_accepted().is_none() {
+            if cached_order.ts_accepted().is_none() {
                 return Ok(None);
             }
 
@@ -1558,35 +1580,12 @@ impl ReportState {
                 "Order {venue_order_id} not active at venue and no trades found; recovering as Canceled"
             );
 
-            let mut report = OrderStatusReport::new(
-                self.core.account_id,
-                instrument_id,
-                resolved_client_order_id,
-                venue_order_id,
-                cached.order_side().into(),
-                cached.order_type(),
-                cached.time_in_force(),
-                OrderStatus::Canceled,
-                cached.quantity(),
-                cached.filled_qty(),
-                ts_init,
-                ts_init,
-                ts_init,
-                None,
-            );
-            report.price = cached_price;
+            let mut report =
+                build_report(OrderStatus::Canceled, cached_order.filled_qty(), ts_init);
             report.cancel_reason = Some("ORDER_NOT_FOUND_AT_VENUE".to_string());
             return Ok(Some(report));
         }
 
-        let Some(cached_order) = cached.as_ref() else {
-            log::debug!(
-                "Order {venue_order_id} has trades but no cached order; deferring to engine"
-            );
-            return Ok(None);
-        };
-
-        let quantity = cached_order.quantity();
         let (filled_before, leg_quantity) =
             venue_leg_filled_before_and_quantity(cached_order, venue_order_id, size_prec)?;
         let avg_px = collected.avg_px;
@@ -1616,23 +1615,7 @@ impl ReportState {
             order_fills.len(),
         );
 
-        let mut report = OrderStatusReport::new(
-            self.core.account_id,
-            instrument_id,
-            resolved_client_order_id,
-            venue_order_id,
-            cached_order.order_side().into(),
-            cached_order.order_type(),
-            cached_order.time_in_force(),
-            order_status,
-            quantity,
-            filled_qty,
-            ts_event,
-            ts_event,
-            ts_init,
-            None,
-        );
-        report.price = cached_price;
+        let mut report = build_report(order_status, filled_qty, ts_event);
 
         report.avg_px = if filled_before.is_zero() {
             avg_px
@@ -1799,7 +1782,7 @@ fn cap_order_status_report(
 async fn fetch_confirmed_fill_reports(
     http_client: &PolymarketClobHttpClient,
     ctx: &FillContext<'_>,
-    token_instruments: &AtomicMap<Ustr, InstrumentAny>,
+    token_instruments: &AtomicMap<Ustr, Arc<InstrumentAny>>,
     params: GetTradesParams,
     scope: FillReportScope,
     ts_init: UnixNanos,
@@ -2042,6 +2025,7 @@ mod tests {
             .then(|| empty_report_task(&client, "order status reports"));
         let client_order_id = ClientOrderId::from("O-MODIFY");
         let instrument_id = *client.core.cache().instrument_ids(None)[0];
+
         {
             let mut state = client.ws_dispatch_state.lock();
             assert!(state.begin_modify(client_order_id, VenueOrderId::from("OLD"), instrument_id));
@@ -2145,6 +2129,7 @@ mod tests {
     ) -> (PolymarketExecutionClient, tokio::task::JoinHandle<()>) {
         let router = Router::new().fallback(move |uri: axum::http::Uri| {
             let trades = trades.clone();
+
             async move {
                 Json(if uri.path().starts_with("/data/order/") {
                     serde_json::Value::Null
@@ -2256,6 +2241,7 @@ mod tests {
             AccountType::Cash,
             Some(Currency::pUSD()),
         );
+
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         let locks = Arc::new(Mutex::new(CollateralLocks::default()));
@@ -2266,6 +2252,7 @@ mod tests {
             let emitter = emitter.clone();
             let locks = locks.clone();
             let settlement = settlement.clone();
+
             async move {
                 fetch_and_emit_account_state(
                     &client,

@@ -573,10 +573,9 @@ impl BlockchainExecutionClient {
             .erc20_contract
             .balance_of(token_address, &self.wallet_address)
             .await?;
-        let token_balance = TokenBalance::new(amount, token);
 
-        // TODO: Use price oracle here and cache, to get the latest price then convert to USD
-        // then use token_balance.set_amount_usd(amount_usd) to set the amount_usd value.
+        // Wallet refresh records token amounts and leaves `amount_usd` unset
+        let token_balance = TokenBalance::new(amount, token);
 
         Ok(token_balance)
     }
@@ -774,7 +773,7 @@ impl BlockchainExecutionClient {
         Ok(included.tx_hash)
     }
 
-    /// Approves an allowlisted SwapRouter to spend `amount` of `token` via an ERC-20
+    /// Approves an allowlisted `SwapRouter` to spend `amount` of `token` via an ERC-20
     /// `approve` transaction. Zero always revokes the allowance. For nonzero requests,
     /// `unlimited_approval` changes the target to `U256::MAX`.
     ///
@@ -994,7 +993,7 @@ impl BlockchainExecutionClient {
 
     async fn payload_operation_database(&self) -> anyhow::Result<BlockchainCacheDatabase> {
         anyhow::ensure!(
-            !self.core.is_connected(),
+            !self.core.session_established(),
             "Disconnect the execution client before payload storage operations"
         );
 
@@ -1210,6 +1209,7 @@ impl BlockchainExecutionClient {
             .get_active_execution_intent(self.chain.chain_id, &wallet_address)
             .await?
         else {
+            *self.in_flight.lock() = None;
             return Ok(());
         };
         anyhow::ensure!(
@@ -1223,7 +1223,7 @@ impl BlockchainExecutionClient {
             database
                 .mark_execution_intent_recoverable(intent.id)
                 .await?;
-            release_preparing_slot(&self.in_flight);
+            *self.in_flight.lock() = None;
             return Ok(());
         }
 
@@ -1586,7 +1586,7 @@ impl BlockchainExecutionClient {
     }
 
     fn ensure_transaction_ready(&self, purpose: TransactionPurpose) -> anyhow::Result<()> {
-        if !self.core.is_connected() {
+        if !self.core.session_established() {
             anyhow::bail!("Blockchain execution client is not connected");
         }
 
@@ -1862,9 +1862,10 @@ struct RecoveryTransaction {
 ///
 /// The slot is claimed before any preparation RPC call so the `pending` nonce read stays
 /// authoritative: a second transaction is rejected before it can sign. A claim is released
-/// only when preparation fails before signing; from persistence onward the slot is never
-/// released on failure, because the database may have committed before its acknowledgement
-/// was lost.
+/// when preparation fails before signing. From persistence onward a failure keeps the slot,
+/// because the database may have committed before its acknowledgement was lost; connect-time
+/// recovery releases it once the database shows that no active intent owns the signer and no
+/// released intent retains signed bytes.
 #[derive(Clone, Copy, Debug)]
 enum InFlightSlot {
     /// Claimed before preparation; no signed transaction exists yet.
@@ -5712,7 +5713,7 @@ impl BlockchainExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for BlockchainExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected()
+        self.core.session_established()
     }
 
     fn client_id(&self) -> ClientId {
@@ -5776,7 +5777,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         self.pending_tasks.begin_shutdown();
         self.signer = None;
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         log::info!("Stopped: client_id={}", self.core.client_id);
         Ok(())
     }
@@ -5967,7 +5968,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         reason = "keeps transaction verification futures inline without additional boxing"
     )]
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() {
+        if self.core.session_established() {
             log::warn!("Blockchain execution client already connected");
             return Ok(());
         }
@@ -6349,7 +6350,7 @@ impl ExecutionClient for BlockchainExecutionClient {
         }
 
         self.register_migration_check();
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!(
             "Blockchain execution client connected on chain {}",
@@ -6365,7 +6366,7 @@ impl ExecutionClient for BlockchainExecutionClient {
             .finish_shutdown(Duration::from_secs(5), Duration::from_secs(2))
             .await;
         self.signer = None;
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         tasks_result
             .map_err(|e| anyhow::anyhow!("Failed to terminate blockchain submissions: {e}"))?;
         Ok(())
@@ -6429,6 +6430,7 @@ mod tests {
 
     use std::{
         cell::RefCell,
+        future::Future,
         rc::Rc,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -6471,12 +6473,15 @@ mod tests {
         types::Price,
     };
     use rstest::rstest;
-    use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions};
+    use sqlx::{
+        PgPool,
+        postgres::{PgAdvisoryLock, PgAdvisoryLockKey, PgPoolOptions},
+    };
     use ustr::Ustr;
 
     use super::*;
     use crate::{
-        cache::database::tests::connect_test_database,
+        cache::database::tests::{connect_test_database, postgres_backend_pid},
         config::{
             BlockchainCallEdgeManifest, BlockchainChainAnchorConfig, BlockchainContractManifest,
             BlockchainContractProbe, BlockchainContractRole, BlockchainDeploymentManifest,
@@ -6485,10 +6490,7 @@ mod tests {
         },
         constants::BLOCKCHAIN_VENUE,
         exchanges::arbitrum::UNISWAP_V3,
-        rpc::http::{
-            EXECUTION_RPC_TIMEOUT_SECS,
-            tests::mock::{MockRpcState, start_mock_rpc_server},
-        },
+        rpc::http::tests::mock::{MockRpcState, start_mock_rpc_server},
     };
 
     /// Polls for the receipt of a broadcast transaction until it exists or the poll bound
@@ -7286,7 +7288,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         Some((admin_pool, schema, client, state, cache))
     }
@@ -7795,13 +7797,11 @@ mod tests {
     }
 
     async fn await_pending_tasks(client: &BlockchainExecutionClient) {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            while !client.pending_tasks.all_finished() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_until_async(
+            || async { client.pending_tasks.all_finished() },
+            TEST_TIMEOUT,
+        )
+        .await;
     }
 
     fn collect_order_events(
@@ -9199,7 +9199,7 @@ mod tests {
             "was: {}",
             denied.reason
         );
-        assert!(!client.core.is_connected());
+        assert!(!client.core.session_established());
         assert!(!client.cache.has_database());
         assert!(client.signer.is_none());
         assert!(client.pending_tasks.is_empty());
@@ -9530,7 +9530,7 @@ mod tests {
     #[tokio::test]
     async fn submit_order_denies_without_durable_store() {
         let (mut client, _) = swap_client_with_cache(test_config("http://127.0.0.1:1".to_string()));
-        client.core.set_connected();
+        client.core.set_session_established();
         let order = test_market_sell_order(test_pool().instrument_id);
         let mut receiver = start_with_events(&mut client);
 
@@ -9551,7 +9551,7 @@ mod tests {
     #[tokio::test]
     async fn submit_order_denies_when_transaction_in_flight() {
         let (mut client, _) = swap_client_with_cache(test_config("http://127.0.0.1:1".to_string()));
-        client.core.set_connected();
+        client.core.set_session_established();
         *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
             intent_id: 1,
             nonce: 7,
@@ -12549,18 +12549,15 @@ mod tests {
             .ensure_execution_payload_storage(&keys)
             .await
             .unwrap();
-        let lease = database
+        let mut lease = database
             .acquire_execution_payload_lease(&keys)
             .await
             .unwrap();
+        let blocker_pid = lease.backend_pid().await;
         let rotated = payload_test_keys([0x72; 32], vec![[0x71; 32]], "action-lease");
         let mut operation = Box::pin(database.rewrap_execution_payload_storage(&rotated, 1));
 
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut operation)
-                .await
-                .is_err()
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut operation).await;
         let state: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT operation FROM {schema}.execution_payload_state"
         )))
@@ -12570,7 +12567,7 @@ mod tests {
         assert_eq!(state, "ready");
 
         drop(lease);
-        tokio::time::timeout(Duration::from_secs(2), operation)
+        tokio::time::timeout(TEST_TIMEOUT, operation)
             .await
             .unwrap()
             .unwrap();
@@ -13251,7 +13248,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
         let mut receiver = start_with_events(&mut client);
 
         let profiler = test_profiler_with_state(
@@ -13348,7 +13345,8 @@ mod tests {
         let state = swap_rpc_state()
             .await
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_response_release("eth_getTransactionReceipt", Arc::clone(&receipt_release));
+            .with_response_release("eth_getTransactionReceipt", receipt_release);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_submit_inclusion_timeout_test", state).await
         else {
@@ -13359,11 +13357,10 @@ mod tests {
         let mut receiver = start_with_events(&mut client);
 
         client.submit_order(submit_order_cmd(&order)).unwrap();
-        await_recorded_requests(&state, "eth_getTransactionReceipt", 3).await;
+        await_recorded_requests(&state, "eth_getTransactionReceipt", 1).await;
         tokio::time::timeout(Duration::from_secs(3), await_pending_tasks(&client))
             .await
-            .unwrap();
-        receipt_release.add_permits(3);
+            .expect("execution did not honor the receipt timeout");
 
         // Broadcast acceptance was observed, so the order is submitted; the unobserved
         // inclusion justifies no further event
@@ -13916,7 +13913,7 @@ mod tests {
     #[tokio::test]
     async fn wrap_refuses_without_durable_store() {
         let (mut client, _) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
 
         let error = client.wrap(U256::from(1_000_u64)).await.unwrap_err();
 
@@ -13970,7 +13967,7 @@ mod tests {
     #[tokio::test]
     async fn in_flight_guard_rejects_second_transaction() {
         let (mut client, _) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
         *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
             intent_id: 1,
             nonce: 7,
@@ -14972,7 +14969,7 @@ mod tests {
     #[tokio::test]
     async fn disconnect_revokes_signer_and_blocks_execution() {
         let (mut client, state) = client_with_mock_rpc(ready_rpc_state()).await;
-        client.core.set_connected();
+        client.core.set_session_established();
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
@@ -15019,7 +15016,9 @@ mod tests {
     async fn reconnect_after_aborted_submission_releases_preparing_claim() {
         // The swap task blocks in its first RPC; disconnect aborts it mid-preparation, and the
         // following connect awaits termination and releases the stale claim
-        let state = ready_rpc_state().with_sleep("eth_getBlockByNumber", Duration::from_secs(30));
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = ready_rpc_state().with_response_release("eth_getBlockByNumber", response_gate);
+
         let Some((admin_pool, schema, mut client, state, _)) =
             swap_client_with_database("execution_reconnect_claim_test", state).await
         else {
@@ -15108,7 +15107,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
 
         let state = signing_rpc_state();
@@ -15127,7 +15128,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         let advisory_lock = i64::from(std::process::id());
 
@@ -15154,26 +15155,11 @@ mod tests {
             .execute(&mut *lock_transaction)
             .await
             .unwrap();
+        let blocker_pid = postgres_backend_pid(&mut lock_transaction).await;
 
         let value = U256::from(1_000_000_000_000_000_u64);
-        let in_flight = Arc::clone(&client.in_flight);
         let mut wrap = Box::pin(client.wrap(value));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    result = &mut wrap => {
-                        panic!("persistence completed while the table was locked: {result:?}")
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(1)) => {}
-                }
-
-                if matches!(*in_flight.lock(), Some(InFlightSlot::AwaitingFinality(_))) {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut wrap).await;
         drop(wrap);
         lock_transaction.rollback().await.unwrap();
 
@@ -15448,10 +15434,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_dispatch_keeps_record_and_in_flight_slot() {
-        let state = signing_rpc_state().with_sleep(
-            "eth_sendRawTransaction",
-            Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-        );
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let state =
+            signing_rpc_state().with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_cancel_test", state).await
         else {
@@ -15496,13 +15482,12 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_receipt_polling_keeps_record_and_in_flight_slot() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_send_raw_transaction_echo()
             .with_response("eth_getTransactionReceipt", RECEIPT_SUCCESS)
-            .with_sleep(
-                "eth_getTransactionReceipt",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_getTransactionReceipt", response_gate);
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_receipt_cancel_test", state).await
         else {
@@ -15598,10 +15583,12 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_table_loss_does_not_release_rejected_broadcast() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_sendRawTransaction", SEND_RAW_TRANSACTION_REJECTED)
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep("eth_sendRawTransaction", Duration::from_secs(1));
+            .with_response_release("eth_sendRawTransaction", Arc::clone(&response_gate));
+
         let Some((admin_pool, schema, mut client, state)) =
             execution_client_with_database("execution_rejected_update_test", state).await
         else {
@@ -15619,6 +15606,7 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        response_gate.add_permits(1);
 
         let error = wrap.await.unwrap_err();
 
@@ -15720,12 +15708,11 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_timeout_marks_dropped_and_keeps_ownership() {
+        let response_gate = Arc::new(tokio::sync::Semaphore::new(0));
         let state = signing_rpc_state()
             .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
-            .with_sleep(
-                "eth_sendRawTransaction",
-                Duration::from_secs(EXECUTION_RPC_TIMEOUT_SECS + 2),
-            );
+            .with_response_release("eth_sendRawTransaction", response_gate);
+
         let Some((admin_pool, schema, mut client, _)) =
             execution_client_with_database("execution_timeout_test", state).await
         else {
@@ -16338,6 +16325,148 @@ mod tests {
         drop_execution_schema(&admin_pool, &schema).await;
     }
 
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_payload_rollback() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_payload_rollback_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash \
+             ADD CONSTRAINT execution_hash_reject CHECK (FALSE)"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {schema}.execution_transaction_hash DROP CONSTRAINT execution_hash_reject"
+        )))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+        let released = *client.in_flight.lock();
+        // The fixture chain stays behind the finalized tip that connect records, so the admitted
+        // wrap reserves its intent and then stops before signing
+        client
+            .wrap(U256::from(2_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+
+        assert!(released.is_none(), "was: {released:?}");
+        assert_eq!(
+            execution_intent_markers(&admin_pool, &schema).await,
+            vec![
+                ("wrap".into(), "recoverable".into(), false, false),
+                ("wrap".into(), "recoverable".into(), false, false),
+            ]
+        );
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_stale_slot_when_recoverable_commit_fails() {
+        let Some((admin_pool, schema, client, _)) = execution_client_with_database(
+            "execution_recoverable_commit_restart_test",
+            ready_rpc_state(),
+        )
+        .await
+        else {
+            return;
+        };
+
+        let database = client.cache.database.as_ref().unwrap();
+        let intent = reserve_test_wrap_intent(database).await;
+        let tx_hash = B256::from([0x55; 32]);
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
+
+        install_recoverable_commit_rejection(&admin_pool, &schema).await;
+
+        let error = client.reconcile_unresolved_execution().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to commit recoverable transition"),
+            "was: {error}"
+        );
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
+    #[allow(unsafe_code)] // env-var mutation uses the test client's dedicated signer variable
+    #[tokio::test]
+    async fn reconnect_releases_stale_slot_after_terminal_marker() {
+        let state = ready_rpc_state()
+            .with_response("eth_getTransactionReceipt", RECEIPT_NULL)
+            .with_send_raw_transaction_echo();
+
+        let Some((admin_pool, schema, mut client, _)) =
+            execution_client_with_database("execution_terminal_marker_restart_test", state).await
+        else {
+            return;
+        };
+
+        // SAFETY: this test binary owns the dedicated test signer variable
+        unsafe { std::env::set_var("BLOCKCHAIN_TEST_PRIVATE_KEY", TEST_PRIVATE_KEY) };
+        client
+            .wrap(U256::from(1_000_000_000_000_000_u64))
+            .await
+            .unwrap_err();
+        let in_flight = awaiting_in_flight(&client);
+        // A terminal marker committed without releasing the slot stands in for one whose
+        // commit acknowledgement was lost
+        let database = client.cache.database.as_ref().unwrap();
+        database
+            .record_execution_status(
+                in_flight.intent_id,
+                &in_flight.tx_hash.to_string(),
+                TransactionStatus::Reverted,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        database
+            .mark_execution_event_emitted(in_flight.intent_id, "terminal")
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+        let _events = start_with_events(&mut client);
+
+        client.connect().await.unwrap();
+
+        assert!(client.in_flight.lock().is_none());
+
+        drop_execution_schema(&admin_pool, &schema).await;
+    }
+
     #[tokio::test]
     async fn protected_restart_authenticates_envelope_before_recovery() {
         let initial_state = broadcast_rpc_state()
@@ -16459,16 +16588,12 @@ mod tests {
         .await
         .unwrap();
 
+        let blocker_pid = postgres_backend_pid(&mut reservation).await;
         let mut reconciliation = Box::pin(database.get_active_execution_intent(42161, WALLET));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut reconciliation)
-                .await
-                .is_err(),
-            "reconciliation did not wait for the reservation fence"
-        );
+        wait_for_postgres_blocker(&admin_pool, &schema, blocker_pid, &mut reconciliation).await;
 
         reservation.commit().await.unwrap();
-        let intent = tokio::time::timeout(Duration::from_secs(2), reconciliation)
+        let intent = tokio::time::timeout(TEST_TIMEOUT, reconciliation)
             .await
             .unwrap()
             .unwrap()
@@ -16582,6 +16707,12 @@ mod tests {
         .execute(&admin_pool)
         .await
         .unwrap();
+        *client.in_flight.lock() = Some(InFlightSlot::AwaitingFinality(InFlightTransaction {
+            intent_id: intent.id,
+            nonce: 7,
+            tx_hash,
+            purpose: TransactionPurpose::Wrap,
+        }));
 
         let error = client.reconcile_unresolved_execution().await.unwrap_err();
 
@@ -16591,7 +16722,7 @@ mod tests {
                 .contains("retains signed transaction bytes"),
             "was: {error}"
         );
-        assert!(client.in_flight.lock().is_none());
+        assert_eq!(awaiting_in_flight(&client).tx_hash, tx_hash);
         assert!(
             state
                 .recorded_requests()
@@ -16718,7 +16849,7 @@ mod tests {
             return;
         };
         let database = first_client.cache.database.as_ref().unwrap().clone();
-        let (_, _, raw_tx) =
+        let (_, tx_hash, raw_tx) =
             persist_test_wrap_broadcast(&database, first_client.payload_keys.as_deref()).await;
         let payload_keys = first_client.payload_keys.clone();
         drop(first_client);
@@ -16743,6 +16874,7 @@ mod tests {
             .into_iter()
             .filter(|request| request["method"] == "eth_sendRawTransaction")
             .collect::<Vec<_>>();
+        assert_eq!(awaiting_in_flight(&restarted).tx_hash, tx_hash);
         assert_eq!(broadcasts.len(), 1);
         assert_eq!(broadcasts[0]["params"][0], hex::encode_prefixed(&raw_tx));
         assert_eq!(
@@ -18986,6 +19118,43 @@ mod tests {
         assert!(client.in_flight.lock().is_none());
     }
 
+    async fn wait_for_postgres_blocker<T: Debug>(
+        admin_pool: &PgPool,
+        application: &str,
+        blocker_pid: i32,
+        operation: impl Future<Output = T>,
+    ) {
+        let observer = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(TEST_TIMEOUT)
+            .connect_with((*admin_pool.connect_options()).clone())
+            .await
+            .unwrap();
+
+        let blocked = wait_until_async(
+            || async {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                         AND application_name = $1 AND $2 = ANY(pg_blocking_pids(pid))
+                     )",
+                )
+                .bind(application)
+                .bind(blocker_pid)
+                .fetch_one(&observer)
+                .await
+                .unwrap()
+            },
+            TEST_TIMEOUT,
+        );
+
+        tokio::select! {
+            result = operation => panic!("operation completed before reaching the PostgreSQL lock: {result:?}"),
+            () = blocked => {}
+        }
+    }
+
     async fn connect_test_postgres(
         test_name: &str,
     ) -> Option<(sqlx::PgPool, PostgresConnectOptions)> {
@@ -19035,7 +19204,9 @@ mod tests {
         setup_execution_schema(&admin_pool, &schema).await;
 
         let db_options: sqlx::postgres::PgConnectOptions = pg_config.into();
-        let db_options = db_options.options([("search_path", schema.clone())]);
+        let db_options = db_options
+            .options([("search_path", schema.clone())])
+            .application_name(&schema);
         let database = connect_test_database(db_options).await.unwrap();
         let addr = start_mock_rpc_server(state.clone()).await;
         let mut client = test_client(format!("http://{addr}"));
@@ -19050,7 +19221,7 @@ mod tests {
         client.signer = Some(Arc::new(
             PrivateKeySigner::from_str(TEST_PRIVATE_KEY).unwrap(),
         ));
-        client.core.set_connected();
+        client.core.set_session_established();
 
         Some((admin_pool, schema, client, state))
     }

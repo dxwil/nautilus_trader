@@ -79,14 +79,15 @@ use crate::{
             resolve_book_depth, resolve_instrument_families, select_book_channel,
         },
         enums::{
-            OKXBookAction, OKXBookChannel, OKXGreeksType, OKXInstrumentStatus, OKXInstrumentType,
-            OKXVipLevel,
+            OKXBookAction, OKXBookChannel, OKXContractType, OKXGreeksType, OKXInstrumentStatus,
+            OKXInstrumentType, OKXVipLevel,
         },
         models::OKXInstrument,
         parse::{
-            decode_messages, extract_inst_family, okx_instrument_type_from_symbol,
-            okx_status_to_market_action, parse_base_quote_from_symbol, parse_instrument_any,
-            parse_instrument_id, parse_millisecond_timestamp, parse_price, parse_quantity,
+            bar_spec_as_okx_channel, decode_messages, extract_inst_family,
+            okx_instrument_type_from_symbol, okx_status_to_market_action,
+            parse_base_quote_from_symbol, parse_instrument_any, parse_instrument_id,
+            parse_millisecond_timestamp, parse_price, parse_quantity,
         },
         task::{spawn_task, terminate_tasks},
     },
@@ -121,7 +122,7 @@ pub struct OKXDataClient {
     http_client: OKXHttpClient,
     ws_public: Option<OKXWebSocketClient>,
     ws_business: Option<OKXWebSocketClient>,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     transports_started: bool,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -265,7 +266,7 @@ impl OKXDataClient {
             http_client,
             ws_public: Some(ws_public),
             ws_business,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             transports_started: false,
             tasks: TaskGroup::new(),
             data_sender,
@@ -565,7 +566,7 @@ impl OKXDataClient {
             self.tasks.begin_shutdown();
         }
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         if let Some(ws) = self.ws_public.as_ref() {
             ws.begin_shutdown();
@@ -1621,7 +1622,7 @@ impl OKXDataClient {
         self.option_greeks_subs
             .store(AHashMap::<InstrumentId, AHashSet<OKXGreeksType>>::new());
         self.option_summary_family_subs.lock().clear();
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
 
         let mut errors = Vec::new();
         if let Err(e) = task_result {
@@ -2090,7 +2091,7 @@ impl DataClient for OKXDataClient {
             return Err(e);
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
@@ -2130,7 +2131,7 @@ impl DataClient for OKXDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -2330,6 +2331,8 @@ impl DataClient for OKXDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {
@@ -2513,7 +2516,8 @@ impl DataClient for OKXDataClient {
             let ws = self.public_ws()?.clone();
             self.spawn_ws(
                 async move {
-                    ws.unsubscribe_trades(instrument_id, false) // TODO: Aggregated trades?
+                    // Match the public trades channel selected on subscribe
+                    ws.unsubscribe_trades(instrument_id, false)
                         .await
                         .context("trades unsubscribe")
                 },
@@ -2578,6 +2582,8 @@ impl DataClient for OKXDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            bar_spec_as_okx_channel(bar_type.spec())?;
+
             let ws = self.business_ws()?.clone();
             self.spawn_ws(
                 async move {
@@ -2854,7 +2860,6 @@ impl DataClient for OKXDataClient {
         let load_spreads = self.config.load_spreads;
 
         self.spawn_task(async move {
-
             let instrument = match http
                 .fetch_instrument(instrument_id)
                 .await
@@ -2876,34 +2881,33 @@ impl DataClient for OKXDataClient {
                 }
             };
 
-            let inst_id = instrument.id();
-            let symbol = inst_id.symbol.as_str();
-
-            if instrument.is_spread() && !load_spreads {
-                log::error!("Instrument {instrument_id} is a spread but load_spreads is false");
-                return;
-            }
-
-            if !instrument.is_spread() {
-                let inst_type = okx_instrument_type_from_symbol(symbol);
-                if !instrument_types.contains(&inst_type) {
-                    log::error!(
-                        "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
-                    );
-                    return;
-                }
-            }
-
-            if !contract_filter_with_config_types(contract_types.as_ref(), &instrument) {
-                log::error!(
-                    "Instrument {instrument_id} filtered out by contract_types config"
-                );
-                return;
-            }
+            let rejection = instrument_filter_rejection(
+                instrument_id,
+                &instrument,
+                &instrument_types,
+                contract_types.as_ref(),
+                load_spreads,
+            );
 
             let _update_guard = update_lock.lock();
 
             if cancel.is_cancelled() {
+                return;
+            }
+
+            if let Some(reason) = rejection {
+                log::error!("{reason}");
+
+                let event = DataEvent::RequestFailed(DataRequestFailed {
+                    request_id,
+                    reason,
+                    response: None,
+                });
+
+                if let Err(e) = sender.send(event) {
+                    log::error!("Failed to send instrument request failure: {e}");
+                }
+
                 return;
             }
 
@@ -3183,6 +3187,37 @@ impl DataClient for OKXDataClient {
 
         Ok(())
     }
+}
+
+fn instrument_filter_rejection(
+    instrument_id: InstrumentId,
+    instrument: &InstrumentAny,
+    instrument_types: &[OKXInstrumentType],
+    contract_types: Option<&Vec<OKXContractType>>,
+    load_spreads: bool,
+) -> Option<String> {
+    if instrument.is_spread() {
+        if !load_spreads {
+            return Some(format!(
+                "Instrument {instrument_id} is a spread but load_spreads is false"
+            ));
+        }
+    } else {
+        let inst_type = okx_instrument_type_from_symbol(instrument.id().symbol.as_str());
+        if !instrument_types.contains(&inst_type) {
+            return Some(format!(
+                "Instrument {instrument_id} type {inst_type:?} not in configured types {instrument_types:?}"
+            ));
+        }
+    }
+
+    if !contract_filter_with_config_types(contract_types, instrument) {
+        return Some(format!(
+            "Instrument {instrument_id} filtered out by contract_types config"
+        ));
+    }
+
+    None
 }
 
 /// Resolves the set of [`OKXGreeksType`] conventions for an option greeks subscription.
@@ -5610,6 +5645,91 @@ mod tests {
             assert_eq!(definition.ts_init(), ts_init);
             assert_eq!(definition.price_increment(), Price::from("0.5"));
         }
+    }
+
+    #[tokio::test]
+    async fn mismatched_instrument_request_rejects_definition_and_metadata() {
+        let state = RefreshServerState {
+            instruments_payload: Arc::new(tokio::sync::Mutex::new(test_payload(
+                "http_get_instruments_spot_usdc.json",
+            ))),
+            ..Default::default()
+        };
+
+        let addr = start_refresh_server(state).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+
+        let client = OKXDataClient::new(
+            *OKX_CLIENT_ID,
+            OKXDataClientConfig {
+                base_url_http: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let requested = InstrumentId::from("ETH-USDC.OKX");
+        let unrelated = InstrumentId::from("BTC-USDC.OKX");
+        let request_id = UUID4::new();
+
+        client
+            .request_instrument(RequestInstrument::new(
+                requested,
+                None,
+                None,
+                Some(*OKX_CLIENT_ID),
+                request_id,
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("instrument request timed out");
+
+        let Some(DataEvent::RequestFailed(failure)) = event else {
+            panic!("expected instrument request failure, was {event:?}");
+        };
+
+        assert_eq!(failure.request_id, request_id);
+        assert!(failure.response.is_none());
+        assert!(
+            failure.reason.contains(&format!(
+                "expected instrument {requested}, received {unrelated}"
+            )),
+            "{}",
+            failure.reason
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+
+        for symbol in [requested.symbol.inner(), unrelated.symbol.inner()] {
+            assert!(client.instruments_by_symbol.get_cloned(&symbol).is_none());
+            assert!(client.http_client.get_instrument(&symbol).is_none());
+            assert_eq!(client.http_client.inst_id_code(&symbol), None);
+            assert_eq!(client.http_client.trade_quote_ccy_list(&symbol), None);
+        }
+
+        let error = client
+            .http_client
+            .request_instrument(requested)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<OKXInstrumentDefinitionError>()
+                .is_some()
+        );
+        assert!(
+            client
+                .http_client
+                .get_instrument(&unrelated.symbol.inner())
+                .is_none()
+        );
     }
 
     #[tokio::test]

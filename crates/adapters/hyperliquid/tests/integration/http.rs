@@ -57,7 +57,7 @@ use nautilus_model::{
     data::BarType,
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     reports::FillReport,
     types::{Currency, Money, Price, Quantity},
 };
@@ -1276,6 +1276,92 @@ async fn test_request_position_status_reports_skips_perp_fetch_for_outcome_filte
         1,
         "outcome filter must issue exactly one info request"
     );
+}
+
+#[rstest]
+#[case::fractional("9999.8", "9999.9")]
+#[case::integer_boundary("99999", "100000")]
+#[case::six_digits("123456", "123457")]
+#[case::captured_btc_asks("110430", "110431")]
+#[tokio::test]
+async fn test_submit_and_modify_preserve_perpetual_ticks(
+    #[case] price: &str,
+    #[case] amended_price: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let mut client = HyperliquidHttpClient::from_credentials(
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        None,
+        HyperliquidEnvironment::Mainnet,
+        60,
+        None,
+    )
+    .unwrap();
+    client.set_base_info_url(format!("http://{addr}/info"));
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+    client.set_account_id(AccountId::new("HYPERLIQUID-001"));
+
+    let id = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+    let instrument = client
+        .request_instruments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|instrument| instrument.id() == id)
+        .unwrap();
+    client.cache_instrument(&instrument);
+
+    let order_price = Price::from(price);
+    let quantity = Quantity::from("0.00100");
+    let report = client
+        .submit_order(
+            id,
+            ClientOrderId::new("O-BTC-PRICE-GRID-001"),
+            OrderSide::Sell,
+            OrderType::Limit,
+            quantity,
+            TimeInForce::Gtc,
+            Some(order_price),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let submitted = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(submitted["action"]["type"], "order");
+    assert_eq!(submitted["action"]["orders"][0]["p"], price);
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+
+    let next_price = instrument
+        .next_price_from_decimal(OrderSide::Sell, order_price.as_decimal(), 1)
+        .unwrap();
+    assert_eq!(next_price, Price::from(amended_price));
+
+    client
+        .modify_order(
+            id,
+            Some(report.venue_order_id),
+            OrderSide::Sell,
+            OrderType::Limit,
+            next_price,
+            quantity,
+            None,
+            false,
+            true,
+            TimeInForce::Gtc,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let modified = state.last_request_body.lock().await.clone().unwrap();
+    assert_eq!(modified["action"]["type"], "modify");
+    assert_eq!(modified["action"]["oid"], 12345);
+    assert_eq!(modified["action"]["order"]["p"], amended_price);
 }
 
 #[rstest]
@@ -2555,8 +2641,13 @@ async fn test_request_position_status_reports_fails_when_later_dex_fetch_fails()
 }
 
 #[rstest]
+#[case::reduce_only_size_decrease(true, "0")]
+#[case::ordinary_size_decrease(false, "0.05")]
 #[tokio::test]
-async fn test_request_order_status_report_open_order() {
+async fn test_request_order_status_report_open_order(
+    #[case] reduce_only: bool,
+    #[case] expected_filled_qty: &str,
+) {
     let state = TestServerState::default();
     *state.frontend_open_orders_response.lock().await = Some(json!([{
         "coin": "BTC",
@@ -2571,7 +2662,7 @@ async fn test_request_order_status_report_open_order() {
         "triggerCondition": "N/A",
         "triggerPx": "0.0",
         "tif": "Alo",
-        "reduceOnly": true
+        "reduceOnly": reduce_only
     }]));
 
     let addr = start_mock_server(state).await;
@@ -2584,21 +2675,19 @@ async fn test_request_order_status_report_open_order() {
         .unwrap()
         .expect("should find open order");
 
-    // Status stays Accepted (matching bulk path) because we lack avg_px
-    // for safe PartiallyFilled reconciliation. Real fills arrive via WebSocket.
     assert_eq!(report.order_status, OrderStatus::Accepted);
     assert_eq!(report.order_type, OrderType::Limit);
     assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.quantity, Quantity::from("0.1"));
+    assert_eq!(report.filled_qty, Quantity::from(expected_filled_qty));
+    assert_eq!(report.price, Some(Price::from("95000.0")));
     assert!(report.post_only);
-    assert!(report.reduce_only);
-    assert!(report.price.is_some(), "open order retains limit price");
+    assert_eq!(report.reduce_only, reduce_only);
     assert!(
         report.trigger_price.is_none(),
         "non-conditional limit order must not carry Hyperliquid's placeholder trigger price"
     );
     assert!(report.trigger_type.is_none());
-    assert_eq!(report.filled_qty.as_f64(), 0.05);
-    assert_eq!(report.quantity.as_f64(), 0.1);
 }
 
 #[rstest]

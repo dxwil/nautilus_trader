@@ -87,11 +87,19 @@ contracts (e.g. `BTC-27MAR26-70000-P-USDT`) but omit it for USDC-settled
 contracts (e.g. `ETH-28FEB25-2800-C`). The adapter appends `-OPTION` to
 whatever symbol the API returns.
 
+For public WebSocket subscriptions and unsubscriptions, the data client selects the product socket
+from the suffix in the instrument's symbol. Routing works even when the cache lacks the instrument
+definition. The client rejects subscriptions for unconfigured products locally.
+
 ## Instrument loading
 
 The data and execution clients load all instruments for their configured `product_types` when they
 connect. The default is `LINEAR`. Include each product type required by your subscriptions or
 orders.
+
+When Bybit provides a `tags` array for a linear or inverse instrument, the adapter exposes it
+as `instrument.info["tags"]`. The metadata preserves tag values, their order, and empty arrays.
+When the data client accepts a definition with changed tags, it publishes an instrument update.
 
 ## Reconciliation
 
@@ -105,18 +113,28 @@ Uncached instruments follow the
 Bybit uses the execution client's `load_ids` for this scope.
 
 - A closed order or fill with an uncached in-scope instrument fails direct report requests.
+- Bybit's ordinary history omits `Cancelled`, `Rejected`, and `Deactivated`. The adapter requests
+  those statuses separately and uses the ordinary pass to retrieve partially filled orders. Bybit's
+  default ordinary query covers seven days. The three requested statuses have 24-hour retention and
+  share a 10,000-order cap per query. See [Bybit order history](https://bybit-exchange.github.io/docs/v5/order/order-list).
 - With `reconciliation_lookback_mins`, mass status records one cutoff at millisecond precision
-  for order and fill history, marks missing historical instruments or unlinked fills incomplete,
-  and keeps open orders of any age.
-- Lookbacks of 24 hours or longer mark history incomplete because fully canceled, rejected,
-  and deactivated orders have only
-  [24-hour retention](https://bybit-exchange.github.io/docs/v5/order/order-list).
-  The default venue order-history query covers seven days. With a lookback longer than seven days,
-  the fill query returns only the first seven days after the cutoff, so recent fills can be absent.
+  for order and fill history, marks missing historical fill instruments or unlinked fills incomplete,
+  and keeps open orders of any age. With a lookback longer than seven days, the fill query returns only
+  the first seven days after the cutoff, so recent fills can be absent.
+- Mass status preserves successful order reports and marks history incomplete when an order-history
+  pass fails, a terminal-status query reaches its cap, or the cutoff is at least 24 hours old when
+  collection finishes. A missing historical order instrument also marks history incomplete.
+- Periodic order checks keep valid reports when history is incomplete and use targeted queries for
+  missing orders. If a targeted query finds no match, it leaves the order unresolved when history
+  is incomplete or the cached submission time is unknown or at least 24 hours old.
+- Without `reconciliation_lookback_mins`, incomplete order history sets the cutoff to the earliest
+  closed order or fill in the reports. Fills for instruments without a position report, such as
+  spot pairs, then update order state but not positions.
 - With a non-empty `load_ids`, bulk option fill queries request each base coin in the scope.
   Unscoped queries use Bybit's [BTC default](https://bybit-exchange.github.io/docs/v5/order/execution),
   so bounded mass status marks the entire report incomplete when `OPTION` is configured.
-- Order parse and commission construction errors fail the request.
+- An active order parse error or a commission construction error fails the request.
+  A parse error for an identifiable historical order marks mass status incomplete.
 
 See [Reconciliation reports](#reconciliation-reports) for report collection and order status mapping.
 
@@ -403,29 +421,47 @@ Conditional orders also support trigger-price amendments.
 Batch submit, batch modify, and batch cancel use the trade WebSocket on mainnet and testnet. In demo
 mode the adapter falls back to individual HTTP requests, because the demo environment has no trade WebSocket.
 
-Bybit accepts at most 10 Spot orders, 20 Linear or Inverse orders, or 5 Option orders in one batch
-request. Linear, Inverse, and Spot batches consume UID quota per order, while an Option batch
-consumes one request. The adapter splits Spot, Linear, and Inverse batches into groups of 10 by
-default so one request cannot exceed the standard rolling UID allowance. It splits Option batches
-into groups of five. The HTTP batch-cancel method accepts up to 20 Option operations in one call.
+The adapter sends up to 10 orders per batch for Spot, Linear, and Inverse. Each order consumes one
+unit of UID quota. This is the Spot batch maximum and fits the default Linear and Inverse quotas.
+Bybit's [batch rate-limit rules](https://bybit-exchange.github.io/docs/v5/rate-limit#instructions-for-batch-endpoints)
+describe quota consumption. Its [REST batch-place reference](https://bybit-exchange.github.io/docs/v5/order/batch-place)
+lists a payload maximum of 20 for Linear and Inverse.
+
+Option batches consume one unit of UID quota per request. The trade WebSocket and REST each allow
+up to five Option orders per batch, per the [Bybit changelog](https://bybit-exchange.github.io/docs/changelog/v5#2026-08-25).
+
+The adapter's HTTP batch-cancel method accepts up to 10 Spot orders or 20 Linear, Inverse, or Option
+orders per call. It splits them into requests within the batch limits above.
 
 ### Cancel-all orders
 
 For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter, the adapter updates
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
-reconciliation. The cancel request, history lookup, and confirmation queries share one
-`http_timeout_secs` deadline. The adapter waits
-`retry_delay_initial_ms` (at least 1 ms) between polling rounds. If a request fails or the deadline
-expires, unconfirmed orders stay open locally until a later order update or reconciliation confirms
-closure. With an `order_side` filter, the adapter uses batch cancel for matching orders instead.
+reconciliation.
+
+- After a successful cancel request, the adapter reads the first pages of ordinary and filtered
+  order history and applies confirmations as each page arrives. It then checks unresolved orders
+  individually, including after a history read fails.
+- The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
+  The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
+- If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
+  stay open locally until a later update or reconciliation confirms closure.
+
+Direct HTTP cancel-all returns a snapshot of order history after Bybit accepts the request. The
+snapshot may omit recent cancellations. Use order updates or query the order to confirm its status.
+The call can return a history error after Bybit accepts the cancel request.
+
+With an `order_side` filter, the adapter uses batch cancel for matching orders.
 See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for command routing.
 
 ### Reconciliation reports
 
-With `LiveNode`, open-order and targeted order checks collect order reports on a runtime worker. The
-node accepts the reports before finalization updates order identities on the core thread. Expired or
-canceled collections retain the identities needed for pending cancel and amend rejections. Startup
-mass status and direct asynchronous report methods still collect and finalize in one call.
+With `LiveNode`, a runtime worker collects order reports for open-order and targeted order checks,
+position reports for position checks, and fill reports when targeted order or position checks need
+them. The node accepts an order collection before finalization updates order identities on the core
+thread. If an order collection expires or is canceled, Bybit retains the existing identities
+needed for pending cancel and amend rejections. Startup mass status and direct asynchronous order
+report methods collect and finalize in one call.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than
@@ -445,8 +481,47 @@ reconciliation handles the unknown price.
 | Leverage control | -    | ✓      | ✓       | -      | Not applicable for Options.                                 |
 | Margin mode      | -    | ✓      | ✓       | ✓      | `ISOLATED_MARGIN`, `REGULAR_MARGIN`, or `PORTFOLIO_MARGIN`. |
 
-Set `margin_mode` on the execution client config to apply a `BybitMarginMode` to the account when
-the client connects.
+At startup, the execution client requests any configured `margin_mode`, then reads and logs the
+effective mode from `/v5/account/info`. Leave `margin_mode` unset to keep the account's current mode.
+Startup fails if the switch request fails, even when the account already uses the configured mode.
+It also fails if the client cannot read the mode or the effective mode differs from the configured
+mode. For a rejected switch, the client logs Bybit's error code and any reason codes and messages
+Bybit returns.
+
+Bybit Demo supports portfolio margin with simulated funds. To switch a Unified Trading Account to
+`PORTFOLIO_MARGIN`, use one-way position mode and clear any hedge-mode orders or positions. Bybit
+requires an account initial margin rate of at most 100% after the switch. Inverse contracts require
+their settlement asset to be enabled as collateral. See
+[Bybit's margin mode requirements](https://www.bybit.com/en/help-center/article/Differences-Between-the-Margin-Modes-Under-the-Unified-Trading-Account).
+
+In `PORTFOLIO_MARGIN`, the client logs a warning and skips configured `futures_leverages` from the
+Rust execution client config. Bybit's [REST position endpoint](https://bybit-exchange.github.io/docs/v5/position)
+returns empty strings for position-level leverage, initial and maintenance margin, and liquidation price.
+Monitor the account maintenance margin rate for liquidation risk.
+
+#### Portfolio margin account state
+
+In portfolio margin mode, Bybit reports margin only at account level. The adapter detects the mode when every
+coin in the wallet data has an empty `totalPositionMM`, whether or not `margin_mode` is set.
+
+- **Margins**: One account-wide USD `MarginBalance` carries `totalInitialMargin` and `totalMaintenanceMargin`
+  without rounding to cents. The adapter omits it when both values are zero.
+- **Balances**: `AccountBalance.locked` comes from Bybit's per-coin `locked` field, the amount reserved for
+  Spot open orders.
+- **Metadata**: `AccountState.info` carries the USD available balance (`total_available_balance`) and the
+  account initial and maintenance margin rates (`account_im_rate`, `account_mm_rate`) as decimal strings.
+- **Freshness**: Unrealized PnL changes alone do not trigger a Bybit wallet update, so margin can lag price
+  moves. Send `query_account` without an `action` to emit a fresh `AccountState` from REST.
+
+In other margin modes, the adapter reports margin per coin, in that coin's currency.
+
+Configure [spot hedging](https://bybit-exchange.github.io/docs/v5/account/set-spot-hedge) on the Bybit account
+in `PORTFOLIO_MARGIN` mode. When enabled, Bybit includes eligible spot holdings in its portfolio risk
+calculation. The adapter reports the resulting account-wide margin totals.
+
+Use Bybit's [account info endpoint](https://bybit-exchange.github.io/docs/v5/account/account-info) to check
+`spotHedgingStatus` and its [wallet balance endpoint](https://bybit-exchange.github.io/docs/v5/account/wallet-balance)
+to check `spotHedgingQty` for each coin.
 
 #### Hedge mode (BothSides)
 
@@ -552,12 +627,12 @@ For non-emulated bracket order lists sent to the Bybit adapter, the entry, take-
 OCO linkage for these legs.
 
 :::warning
-Bybit [rejects reduce-only limit orders when no position exists](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
-In demo trading, an `ETHUSDT-LINEAR` bracket with a resting limit entry can have its entry and conditional
-reduce-only stop-market SL accepted while the non-conditional reduce-only limit TP is rejected with
-`current position is zero, cannot fix reduce-only order qty`.
-The accepted legs can leave the position without a TP order. With `StrategyConfig.manage_contingent_orders`
-enabled, the TP rejection can also cancel its open SL sibling, leaving no exit orders.
+Bybit requires an open position for non-conditional reduce-only limit orders. It can accept a
+resting bracket entry and its conditional reduce-only stop-market SL while rejecting the limit TP
+with `current position is zero, cannot fix reduce-only order qty`. A later entry fill can leave the
+position without a TP order. With `StrategyConfig.manage_contingent_orders` enabled, the TP rejection
+can also cancel the open SL sibling, leaving neither exit in place. See
+[Bybit's reduce-only order rules](https://www.bybit.com/en/help-center/article/Reduce-Only-Order).
 :::
 
 Wait for confirmed entry fills before submitting separate reduce-only exits, and size them to the filled
@@ -1035,22 +1110,28 @@ as independently audited, exchange-wide ground truth of every liquidation.
 
 The adapter queues requests against exact rolling windows before it creates an authentication
 timestamp or signature. HTTP clients and the trade WebSocket share UID state for the same API key
-and environment. Data and execution clients also share IP state when they use the same origin and
-proxy.
+on the default hosts for an environment. Custom hosts have separate UID state per API key and host.
+Data and execution clients also share IP state when they use the same origin and proxy.
 
 | Scope                         | Bybit limit                           | Adapter behavior                              |
 | ----------------------------- | ------------------------------------- | --------------------------------------------- |
 | HTTP IP                       | 600 requests per 5 seconds            | Shared by origin and proxy                    |
-| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment             |
+| HTTP and trade WebSocket UID  | Varies by endpoint and product        | Shared by API key and environment or host     |
 | Trade WebSocket IP            | 3,000 requests per second             | Shared by WebSocket origin and proxy          |
 | WebSocket connection attempts | 500 attempts per 5 minutes per domain | Shared across initial connects and reconnects |
 | Option subscriptions          | 2,000 arguments per connection        | Rejected before subscription state changes    |
 
 The UID limiter includes the documented lower-rate account and user routes, 50-request read
-routes, product-specific order routes, cancel-all limits, and weighted batch operations. HTTP and
-trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
+routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
+process, transaction-log requests to the same REST host with the same API key share one
+25-request-per-second quota across category filters. Withdrawal history allows 300 requests
+per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
+and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
+
+The adapter queues withdrawal requests at up to five per second. Bybit also allows one withdrawal
+per coin and chain every 10 seconds. See the [withdrawal reference](https://bybit-exchange.github.io/docs/v5/asset/withdraw).
 
 The execution client's `recv_window_ms` applies to signed REST requests and trade WebSocket order
 commands. A queued WebSocket order gets its timestamp and receive-window header only after all
@@ -1192,10 +1273,9 @@ WebSocket automatically reconnects. Fast fills with an empty `orderLinkId` are c
 order ID and deferred until the corresponding order update when necessary.
 
 :::warning
-Fast-execution-derived commission is **not authoritative from the venue**. Cached rates can be stale,
-and the formula excludes special fee schedules such as RPI, `extraFees`, product-specific fee caps,
-and rounding rules not verified against the venue. Use the standard `execution` channel or REST
-execution reports when authoritative `execFee` accounting is required.
+Fast-execution commissions are estimates. Cached rates can be stale, and the calculation uses the
+adapter's rounding rules and excludes RPI fee rates, `extraFees`, and product-specific fee caps.
+Use the standard `execution` channel or REST execution reports for venue-reported `execFee` accounting.
 :::
 
 The fast channel delivers only ordinary `Trade` executions. It does not provide other execution types

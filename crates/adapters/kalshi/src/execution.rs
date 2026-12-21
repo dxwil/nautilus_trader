@@ -40,7 +40,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, external_netting_position_id},
     clients::ExecutionClient,
     live::{
         runner::{try_get_data_event_sender, try_get_exec_event_sender},
@@ -74,21 +74,22 @@ use nautilus_model::{
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 
-use self::{
-    context::RecoveryContextError,
-    mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
-    settlement::Registration,
-    snapshot::{
-        collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
-        collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
-    },
-    stream::{PrivateStream, PrivateStreamCommand},
-};
 pub use self::{
     context::{OrderPlan, PrivateState},
     reports::{fill as fill_report, order as order_report},
     snapshot::{KalshiExecutionSnapshot, collect_snapshot},
     submit::request,
+};
+use self::{
+    context::{RecoveryContextError, StartupCash},
+    mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
+    settlement::Registration,
+    snapshot::{
+        collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
+        collect_resting_orders, collect_snapshot_at, load_definition, timestamp,
+        validate_definition, validate_order_scope,
+    },
+    stream::{PrivateStream, PrivateStreamCommand},
 };
 use crate::{
     common::{
@@ -98,6 +99,7 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
+        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -174,7 +176,10 @@ impl KalshiExecutionClient {
             ..Default::default()
         };
 
-        let http = KalshiHttpClient::new_authenticated(&transport)?;
+        let http = KalshiHttpClient::new_authenticated_with_tier(
+            &transport,
+            config.quota_tier_override.as_ref(),
+        )?;
         let clock = get_atomic_clock_realtime();
 
         let mut emitter = ExecutionEventEmitter::new(
@@ -189,7 +194,7 @@ impl KalshiExecutionClient {
             emitter.set_sender(sender);
         }
 
-        core.set_disconnected();
+        core.clear_session_established();
         Ok(Self {
             core,
             clock,
@@ -702,12 +707,17 @@ impl KalshiExecutionClient {
 
     fn stop_session(&mut self) {
         self.core.set_stopped();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.ready.store(false, Ordering::Release);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .invalidate();
+
+        {
+            let mut state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            state.startup_cash = None;
+            state.invalidate();
+        }
 
         if let Some(mut timer) = self.settlement_timer.take() {
             timer.cancel();
@@ -737,8 +747,7 @@ impl ExecutionClient for KalshiExecutionClient {
             return false;
         }
 
-        if !self.core.is_connected()
-            || !self.ready.load(Ordering::Acquire)
+        if !self.core.session_established()
             || !self
                 .ws_client
                 .as_ref()
@@ -752,7 +761,9 @@ impl ExecutionClient for KalshiExecutionClient {
             .lock()
             .expect("private state lock is not poisoned");
 
-        if private.epoch.is_none()
+        if !self.ready.load(Ordering::Acquire)
+            || !private.batches_blocking_admission.is_empty()
+            || private.epoch.is_none()
             || private.epoch
                 != self
                     .ws_client
@@ -872,6 +883,7 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        let started_at = self.clock.get_time_ns();
         anyhow::ensure!(!self.disposed, "Kalshi execution client is disposed");
         anyhow::ensure!(
             self.emitter.is_initialized(),
@@ -879,7 +891,7 @@ impl ExecutionClient for KalshiExecutionClient {
         );
         self.subscribe_instruments();
 
-        if self.core.is_connected()
+        if self.core.session_established()
             && self
                 .ws_client
                 .as_ref()
@@ -932,6 +944,12 @@ impl ExecutionClient for KalshiExecutionClient {
             ws_client: ws_client.clone(),
         };
 
+        let cash = StartupCash::new(started_at);
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .startup_cash = Some(cash);
+
         self.session_tasks.spawn(stream.run(
             receiver,
             pending,
@@ -941,7 +959,7 @@ impl ExecutionClient for KalshiExecutionClient {
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
         let result = async {
-            ws_client.connect().await?;
+            ws_client.connect_private().await?;
             nautilus_common::live::dst::time::timeout(
                 Duration::from_secs(self.config.ws_timeout_secs),
                 initialized,
@@ -953,29 +971,34 @@ impl ExecutionClient for KalshiExecutionClient {
                 Duration::from_secs(self.config.ws_timeout_secs),
                 async {
                     loop {
-                        let session = self
-                            .private
-                            .lock()
-                            .expect("private state lock is not poisoned")
-                            .session
-                            .clone();
-
                         if let Some(AccountAny::Cash(account)) = self.get_account() {
                             anyhow::ensure!(
                                 !account.base.calculate_account_state && !account.allow_borrowing,
                                 "Kalshi bootstrap account policy mismatch"
                             );
-
-                            if account
-                                .base
-                                .base_last_event()
-                                .and_then(|event| event.info)
-                                .is_some_and(|info| {
-                                    info.get("kalshi_session")
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some(session.as_str())
+                            let mut state = self
+                                .private
+                                .lock()
+                                .expect("private state lock is not poisoned");
+                            let epoch = ws_client.connection_epoch();
+                            if epoch.is_some()
+                                && state.epoch == epoch
+                                && account.base.base_last_event().is_some_and(|event| {
+                                    state
+                                        .startup_cash
+                                        .as_ref()
+                                        .is_none_or(|cash| cash.covers(event.ts_event.as_seconds()))
+                                        && event
+                                            .info
+                                            .as_ref()
+                                            .and_then(|info| info.get("kalshi_session"))
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some(state.session.as_str())
                                 })
                             {
+                                state.startup_cash = None;
+                                self.core.set_started();
+                                self.core.set_session_established();
                                 break;
                             }
                         }
@@ -1000,8 +1023,6 @@ impl ExecutionClient for KalshiExecutionClient {
             return Err(e);
         }
 
-        self.core.set_started();
-        self.core.set_connected();
         guard.disarm();
         Ok(())
     }
@@ -1291,47 +1312,103 @@ impl ExecutionClient for KalshiExecutionClient {
             parse_ticker(id)?;
         }
 
-        let ts_init = self.clock.get_time_ns();
-        let records =
-            collect_orders(&self.http, &self.config.account_query(), None, max_pages).await?;
+        let (client_order_id, venue_order_id) = {
+            let cache = self.core.cache();
+            let client_order_id = cmd.client_order_id.or_else(|| {
+                cmd.venue_order_id
+                    .and_then(|id| cache.client_order_id(&id).copied())
+            });
+            let forward = client_order_id.and_then(|id| cache.venue_order_id(&id).copied());
+            let cached = client_order_id.and_then(|id| cache.order_ref(&id));
 
-        let mut matches = Vec::new();
+            anyhow::ensure!(
+                cached.as_deref().is_none_or(|order| {
+                    cmd.instrument_id
+                        .is_none_or(|id| id == order.instrument_id())
+                        && order
+                            .account_id()
+                            .is_none_or(|id| id == self.core.account_id)
+                }) && client_order_id
+                    .and_then(|id| cache.client_id(&id))
+                    .is_none_or(|id| *id == self.core.client_id),
+                "targeted order cache identity mismatch"
+            );
 
-        for value in records.values() {
-            let client_order_id = self.client_order_id(value)?;
-            if cmd
-                .venue_order_id
-                .is_some_and(|id| id.as_str() == value.order_id)
-                || cmd
-                    .client_order_id
-                    .is_some_and(|id| Some(id) == client_order_id)
-            {
-                matches.push((value, client_order_id));
+            let cached_venue = cached.as_deref().and_then(Order::venue_order_id);
+            let venue_order_id = cmd.venue_order_id.or(forward).or(cached_venue);
+
+            if let Some(venue) = venue_order_id {
+                anyhow::ensure!(
+                    forward.is_none_or(|id| id == venue)
+                        && cached_venue.is_none_or(|id| id == venue)
+                        && cache
+                            .client_order_id(&venue)
+                            .is_none_or(|id| Some(*id) == client_order_id),
+                    "targeted order cache identity mismatch"
+                );
             }
-        }
 
-        if matches.is_empty() {
-            return Ok(None);
-        }
+            (client_order_id, venue_order_id)
+        };
+
+        let ts_init = self.clock.get_time_ns();
+        let account = self.config.account_query();
+        let direct = if let Some(id) = venue_order_id {
+            match self.http.get_order(id.as_str()).await {
+                Ok(response) => {
+                    validate_order_scope(&response.order, &account, false)?;
+                    Some(response.order)
+                }
+                Err(
+                    KalshiHttpError::Status(404)
+                    | KalshiHttpError::Http { status: 404, .. }
+                    | KalshiHttpError::Venue { status: 404, .. },
+                ) => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+
+        let (value, actual_client) = if let Some(value) = direct {
+            let actual_client = self.client_order_id(&value)?;
+            (value, actual_client)
+        } else {
+            // Keep the fallback account-wide so a contradictory identity remains visible
+            let records = collect_orders(&self.http, &account, None, max_pages).await?;
+            let mut matched = None;
+
+            for value in records.into_values() {
+                let actual_client = self.client_order_id(&value)?;
+
+                if cmd
+                    .venue_order_id
+                    .is_some_and(|id| id.as_str() == value.order_id)
+                    || cmd
+                        .client_order_id
+                        .is_some_and(|id| Some(id) == actual_client)
+                {
+                    anyhow::ensure!(matched.is_none(), "targeted order identities are ambiguous");
+                    matched = Some((value, actual_client));
+                }
+            }
+
+            let Some(matched) = matched else {
+                return Ok(None);
+            };
+            matched
+        };
 
         anyhow::ensure!(
-            matches.len() == 1,
-            "targeted order identities are ambiguous"
-        );
-        let (value, client_order_id) = matches[0];
-        anyhow::ensure!(
-            cmd.venue_order_id
-                .is_none_or(|id| id.as_str() == value.order_id)
-                && cmd
-                    .client_order_id
-                    .is_none_or(|id| Some(id) == client_order_id)
+            venue_order_id.is_none_or(|id| id.as_str() == value.order_id)
+                && client_order_id.is_none_or(|id| Some(id) == actual_client)
                 && cmd.instrument_id.is_none_or(
                     |id| parse_instrument_id(&value.ticker).is_ok_and(|actual| actual == id)
                 ),
             "targeted order identity mismatch"
         );
         let report = self
-            .order_report(value, ts_init)
+            .order_report(&value, ts_init)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
         self.admit_reports(std::slice::from_ref(&report), &[], None)?;
@@ -1348,13 +1425,15 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         let ts_init = self.clock.get_time_ns();
-        let records = collect_orders(
-            &self.http,
-            &self.config.account_query(),
-            cmd.instrument_id.as_ref().map(|id| id.symbol.as_str()),
-            max_pages,
-        )
-        .await?;
+        let account = self.config.account_query();
+        let ticker = cmd.instrument_id.as_ref().map(|id| id.symbol.as_str());
+
+        let records = if cmd.open_only {
+            collect_resting_orders(&self.http, &account, ticker, max_pages).await?
+        } else {
+            collect_orders(&self.http, &account, ticker, max_pages).await?
+        };
+
         let mut reports = Vec::new();
         let mut omitted = 0;
 
@@ -1731,15 +1810,24 @@ fn position_qty(
     requested: Option<PositionId>,
     account_id: AccountId,
 ) -> Result<Option<Decimal>, OrderDeniedReason> {
-    let expected = PositionId::new(format!("{}-{}", order.instrument_id(), order.strategy_id()));
-
+    let instrument_id = order.instrument_id();
+    let strategy_id = order.strategy_id();
+    let order_position = order.position_id();
+    let cached_position = cache.position_id(&order.client_order_id()).copied();
     let validated = (|| -> anyhow::Result<_> {
+        let bound = requested.or(order_position).or(cached_position);
+        let expected = match (strategy_id.is_external(), bound) {
+            (true, None) => cache
+                .external_netting_position_id(instrument_id, account_id)
+                .context("Kalshi EXTERNAL NETTING position is ambiguous")?,
+            (true, Some(id)) if id == external_netting_position_id(instrument_id, account_id) => id,
+            _ => PositionId::new(format!("{instrument_id}-{strategy_id}")),
+        };
+
         anyhow::ensure!(
             requested.is_none_or(|id| id == expected)
-                && order.position_id().is_none_or(|id| id == expected)
-                && cache
-                    .position_id(&order.client_order_id())
-                    .is_none_or(|id| *id == expected),
+                && order_position.is_none_or(|id| id == expected)
+                && cached_position.is_none_or(|id| id == expected),
             "Kalshi NETTING position binding must match the submitting strategy"
         );
 
@@ -1756,9 +1844,9 @@ fn position_qty(
         };
 
         anyhow::ensure!(
-            position.instrument_id == order.instrument_id()
+            position.instrument_id == instrument_id
                 && position.account_id == account_id
-                && position.strategy_id == order.strategy_id()
+                && position.strategy_id == strategy_id
                 && cache.oms_type(&expected) == Some(OmsType::Netting),
             "Kalshi canonical position scope mismatch"
         );
@@ -1901,7 +1989,7 @@ impl KalshiExecutionClient {
             }
         };
 
-        // Admission's session check fences this cache snapshot across async preparation
+        // Reduce-only admission's session check fences this cache snapshot across preparation
         let position_qty = match position_qty(
             &self.core.cache(),
             &order,
@@ -1919,7 +2007,7 @@ impl KalshiExecutionClient {
         };
 
         anyhow::ensure!(
-            self.is_connected(),
+            !order.is_reduce_only() || self.is_connected(),
             "Kalshi submission requires current-session readiness"
         );
 
@@ -1942,6 +2030,14 @@ impl KalshiExecutionClient {
             .refresh
             .clone()
             .context("Kalshi private recovery missing")?;
+        let epoch = ws_client
+            .connection_epoch()
+            .context("Kalshi private transport is not active")?;
+
+        anyhow::ensure!(
+            self.core.session_established() && ws_client.is_active(),
+            "Kalshi submission requires an active execution connection"
+        );
 
         Ok(Some(submit::Submission {
             order,
@@ -1953,6 +2049,7 @@ impl KalshiExecutionClient {
             emitter: self.emitter.clone(),
             ready: Arc::clone(&self.ready),
             ws_client,
+            epoch,
             refresh,
             session,
             cancellation: self.command_tasks.cancellation_token(),
@@ -2162,11 +2259,11 @@ impl KalshiExecutionClient {
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            self.core.session_established() && ws_client.is_active(),
             "Kalshi change requires an active execution connection"
         );
 
-        let (order, session) = {
+        let order = {
             let mut state = self
                 .private
                 .lock()
@@ -2200,7 +2297,7 @@ impl KalshiExecutionClient {
                 },
             );
 
-            (order, state.session.clone())
+            order
         };
 
         let mutation = Mutation {
@@ -2217,7 +2314,6 @@ impl KalshiExecutionClient {
             epoch,
             deadline,
             refresh,
-            session,
             cancellation: self.command_tasks.cancellation_token(),
         };
 
@@ -2251,6 +2347,8 @@ mod tests {
         events::OrderEventAny,
         orders::builder::OrderTestBuilder,
     };
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    use nautilus_network::http::Method;
 
     use super::*;
 
@@ -2271,6 +2369,518 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/integration/keys.rs"
         ));
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest::rstest]
+    #[case::discovery_ok(false)]
+    #[case::discovery_403(true)]
+    #[tokio::test]
+    async fn execution_tier_fallback_applies_only_on_restricted_discovery(#[case] force_403: bool) {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use nautilus_core::string::secret::SecretString;
+
+        use crate::http::{
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::CreateOrderRequest,
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let valid_costs = Arc::new(AtomicBool::new(true));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        // Discovery-success limits: use the fixture limits as reported (write
+        // refill 303, capacity 404). The 403 case returns the restricted error.
+        let discovered = limits["limits"].clone();
+
+        let create = limits["create"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move || {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let create = create.clone();
+                        async move { Json(create) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+
+                        let response = if force_403 {
+                            (StatusCode::FORBIDDEN, Json(restricted.clone()))
+                        } else {
+                            (StatusCode::OK, Json(discovered.clone()))
+                        };
+
+                        async move { response }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    let valid = Arc::clone(&valid_costs);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+
+                        let cost = if valid.load(Ordering::SeqCst) { 10 } else { 0 };
+
+                        async move {
+                            Json(serde_json::json!({"default_cost": cost, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let (data_batch, execution_batch) = tokio::join!(
+            data.batch_size(Method::POST),
+            execution.http.batch_size(Method::POST)
+        );
+        // Discovery is always attempted now, so /account/limits is called.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+
+        if force_403 {
+            // Restricted key: the configured Advanced fallback applies
+            // (900-token budget, capped at the venue's 30-order limit).
+            assert_eq!(data_batch.unwrap(), 30);
+            assert_eq!(execution_batch.unwrap(), 30);
+        } else {
+            // Discovery succeeded: the limits Kalshi reports win over the
+            // configured fallback. Both clients share the discovered limits
+            // (write capacity 404 / cost 10 = 40).
+            assert_eq!(data_batch.unwrap(), 40);
+            assert_eq!(execution_batch.unwrap(), 40);
+        }
+
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 1);
+
+        let request = CreateOrderRequest {
+            ticker: "QUOTA-TEST".into(),
+            side: BookSide::Bid,
+            count: FixedPoint(Decimal::ONE),
+            price: FixedPoint(Decimal::new(50, 2)),
+            time_in_force: VenueTimeInForce::GoodTillCanceled,
+            self_trade_prevention_type: SelfTradePrevention::Maker,
+            subaccount: 0,
+            exchange_index: 3,
+            client_order_id: Some("quota-order".into()),
+            expiration_time: None,
+            post_only: None,
+            cancel_order_on_pause: None,
+            reduce_only: None,
+        };
+
+        execution.http.create_order(&request).await.unwrap();
+
+        let advance = |secs| async move {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(secs)).await;
+            tokio::time::resume();
+        };
+
+        advance(60).await;
+        execution.http.create_order(&request).await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 2);
+
+        advance(60).await;
+        valid_costs.store(false, Ordering::SeqCst);
+        let e = execution.http.create_order(&request).await.unwrap_err();
+        assert!(e.is_definitely_not_sent());
+        assert!(execution.http.create_order(&request).await.is_err());
+        assert_eq!(writes.load(Ordering::SeqCst), 2);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 3);
+
+        valid_costs.store(true, Ordering::SeqCst);
+        advance(5).await;
+        execution.http.create_order(&request).await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 3);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 4);
+        // Discovery was attempted on every refresh, so /account/limits was
+        // called at least once in both cases.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fallback_then_unrelated_limits_error_blocks_writes() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use nautilus_core::string::secret::SecretString;
+
+        use crate::http::{
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::CreateOrderRequest,
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        let create = limits["create"].clone();
+        let unrelated = serde_json::json!({"error": "forbidden"});
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move || {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let create = create.clone();
+                        async move { Json(create) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        // First refresh: the restricted-key 403 applies the
+                        // configured Advanced fallback. Later refreshes: an
+                        // unrelated limits error (a 403 without the
+                        // restriction message) must fail the refresh.
+                        let n = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if n == 0 {
+                            (StatusCode::FORBIDDEN, Json(restricted.clone()))
+                        } else {
+                            (StatusCode::FORBIDDEN, Json(unrelated.clone()))
+                        };
+
+                        async move { response }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let (data_batch, execution_batch) = tokio::join!(
+            data.batch_size(Method::POST),
+            execution.http.batch_size(Method::POST)
+        );
+        // The fallback applies (Advanced, capped at 30).
+        assert_eq!(data_batch.unwrap(), 30);
+        assert_eq!(execution_batch.unwrap(), 30);
+
+        let request = CreateOrderRequest {
+            ticker: "QUOTA-TEST".into(),
+            side: BookSide::Bid,
+            count: FixedPoint(Decimal::ONE),
+            price: FixedPoint(Decimal::new(50, 2)),
+            time_in_force: VenueTimeInForce::GoodTillCanceled,
+            self_trade_prevention_type: SelfTradePrevention::Maker,
+            subaccount: 0,
+            exchange_index: 3,
+            client_order_id: Some("quota-order".into()),
+            expiration_time: None,
+            post_only: None,
+            cancel_order_on_pause: None,
+            reduce_only: None,
+        };
+
+        execution.http.create_order(&request).await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // Expire the discovery TTL so the next order triggers a refresh,
+        // which now hits the unrelated limits error with valid costs.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+
+        let e = execution.http.create_order(&request).await.unwrap_err();
+        assert!(e.is_definitely_not_sent());
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest::rstest]
+    #[case::create(Method::POST)]
+    #[case::cancel(Method::DELETE)]
+    #[tokio::test]
+    async fn oversized_batch_stays_local_under_advanced_fallback(#[case] method: Method) {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{MethodFilter, get, on},
+        };
+        use nautilus_core::string::secret::SecretString;
+
+        use crate::http::{
+            error::KalshiHttpError,
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::{
+                BatchCancelRequest, BatchCreateRequest, CancelOrderRequest, CreateOrderRequest,
+            },
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders/batched",
+                on(MethodFilter::POST.or(MethodFilter::DELETE), {
+                    let writes = Arc::clone(&writes);
+                    move |Json(body): Json<serde_json::Value>| {
+                        writes.fetch_add(1, Ordering::SeqCst);
+
+                        let orders: Vec<_> = body["orders"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|order| {
+                                if let Some(id) = order["order_id"].as_str() {
+                                    serde_json::json!({"order_id": id, "reduced_by": "1.00"})
+                                } else {
+                                    serde_json::json!({"client_order_id": order["client_order_id"]})
+                                }
+                            })
+                            .collect();
+
+                        async move { Json(serde_json::json!({ "orders": orders })) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move { (StatusCode::FORBIDDEN, Json(restricted.clone())) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        let create_batch = |count: usize| {
+            let orders = (0..count)
+                .map(|i| CreateOrderRequest {
+                    ticker: "QUOTA-TEST".into(),
+                    side: BookSide::Bid,
+                    count: FixedPoint(Decimal::ONE),
+                    price: FixedPoint(Decimal::new(50, 2)),
+                    time_in_force: VenueTimeInForce::GoodTillCanceled,
+                    self_trade_prevention_type: SelfTradePrevention::Maker,
+                    subaccount: 0,
+                    exchange_index: 3,
+                    client_order_id: Some(format!("batch-{i:02}")),
+                    expiration_time: None,
+                    post_only: None,
+                    cancel_order_on_pause: None,
+                    reduce_only: None,
+                })
+                .collect();
+
+            BatchCreateRequest { orders }
+        };
+
+        let cancel_batch = |count| BatchCancelRequest {
+            orders: (0..count)
+                .map(|i| CancelOrderRequest {
+                    order_id: format!("venue-{i:02}"),
+                    subaccount: 0,
+                    exchange_index: 3,
+                    market_ticker: Some("QUOTA-TEST".into()),
+                })
+                .collect(),
+        };
+
+        let submit = |count| {
+            let data = &data;
+            let method = &method;
+            async move {
+                if *method == Method::POST {
+                    data.batch_create_orders(&create_batch(count))
+                        .await
+                        .map(|response| response.orders.len())
+                } else {
+                    data.batch_cancel_orders(&cancel_batch(count))
+                        .await
+                        .map(|response| response.orders.len())
+                }
+            }
+        };
+
+        let error = submit(31).await.unwrap_err();
+        assert!(matches!(
+            error,
+            KalshiHttpError::Quota("batch exceeds the per-request order limit")
+        ));
+        assert!(error.is_definitely_not_sent());
+        assert_eq!(limits_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        assert_eq!(execution.http.batch_size(method.clone()).await.unwrap(), 30);
+        assert_eq!(submit(30).await.unwrap(), 30);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[rstest::rstest]
@@ -2311,10 +2921,9 @@ mod tests {
             .unwrap();
         {
             let mut state = client.private.lock().unwrap();
-            let ticket = state.ledger.begin_refresh();
             state
                 .ledger
-                .apply_refresh(ticket, Decimal::from(3), HashMap::new())
+                .refresh(Decimal::from(3), HashMap::new())
                 .unwrap();
             state
                 .submit(&mut order, Decimal::new(7845, 4), None, &client.emitter)
@@ -2419,7 +3028,7 @@ mod tests {
             .ready
             .store(dispatched != Some(true), Ordering::Release);
 
-        let (ticket, session) = {
+        let session = {
             let mut state = client.private.lock().unwrap();
             state.restore(order.clone());
             let other_id = other.client_order_id();
@@ -2438,7 +3047,7 @@ mod tests {
                 );
             }
 
-            (state.ledger.begin_refresh(), state.session.clone())
+            state.session.clone()
         };
 
         client
@@ -2458,7 +3067,6 @@ mod tests {
 
         let state = client.private.lock().unwrap();
         let pending = dispatched.is_some();
-        assert_eq!(state.ledger.check_refresh(ticket).is_ok(), pending);
         assert_eq!(state.session == session, pending);
         assert_eq!(state.epoch, pending.then_some((3, 4)));
         assert_eq!(
@@ -2516,7 +3124,7 @@ mod tests {
             let epoch = ws_client.connection_epoch().unwrap();
             client.ws_client = Some(ws_client.clone());
             client.ready.store(true, Ordering::Release);
-            client.core.set_connected();
+            client.core.set_session_established();
 
             let session = {
                 let mut state = client.private.lock().unwrap();

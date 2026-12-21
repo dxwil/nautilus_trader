@@ -37,8 +37,8 @@ use crate::{
     },
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeribitHttpClient {
     /// High-level Deribit HTTP client with domain-level abstractions.
     ///
@@ -370,21 +370,16 @@ impl DeribitHttpClient {
 
     /// Requests order status reports for reconciliation.
     ///
-    /// Fetches order statuses from Deribit and converts them to Nautilus `OrderStatusReport`.
-    /// Every instrument is in scope. An unresolved open order fails the request. An unresolved
-    /// closed order inside the request window also fails the request.
-    ///
-    /// # Strategy
-    /// - Uses `/private/get_open_orders` for all open orders (single efficient API call)
-    /// - Uses `/private/get_open_orders_by_instrument` when specific instrument is provided
-    /// - For historical orders (when `open_only=false`), iterates over currencies
+    /// With an instrument filter, fetches that instrument's open orders and history.
+    /// Otherwise, fetches all open orders and reads history by currency. When `open_only`
+    /// is true, the client skips history.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The request fails.
-    /// - An in-scope open order cannot be resolved.
-    /// - An in-scope closed order inside the request window cannot be resolved.
+    /// Returns an error if a request fails, an in-scope order that may be active cannot be resolved
+    /// or parsed, or an in-scope order from an open orders endpoint cannot be parsed.
+    /// For in-scope closed orders inside the request window, a missing instrument or history parse
+    /// error also fails the read.
     #[pyo3(name = "request_order_status_reports")]
     #[pyo3(signature = (account_id, instrument_id=None, start=None, end=None, open_only=true))]
     fn py_request_order_status_reports<'py>(
@@ -478,16 +473,17 @@ impl DeribitHttpClient {
     /// Requests position status reports for reconciliation.
     ///
     /// Fetches positions from Deribit and converts them to Nautilus `PositionStatusReport`.
-    /// Every instrument is in scope. A non-flat position whose instrument is not cached fails the
-    /// request, and no reports are returned.
+    /// Every instrument is in scope. A non-flat position whose instrument is not cached, or whose
+    /// size or direction cannot be parsed, fails the request, and no reports are returned.
     ///
     /// # Strategy
     /// - Uses `currency=any` to fetch all positions in one call
-    /// - Filters by instrument_id if provided
+    /// - Filters by `instrument_id` if provided
     ///
     /// # Errors
     ///
-    /// Returns an error if the request fails or an in-scope non-flat position cannot be resolved.
+    /// Returns an error if the request fails, a non-flat position cannot be parsed, or an in-scope
+    /// non-flat position cannot be resolved.
     #[pyo3(name = "request_position_status_reports")]
     #[pyo3(signature = (account_id, instrument_id=None))]
     fn py_request_position_status_reports<'py>(
@@ -569,13 +565,19 @@ impl From<DeribitHttpError> for PyErr {
         match error {
             // Runtime/operational errors
             DeribitHttpError::Canceled(msg) => to_pyruntime_err(format!("Request canceled: {msg}")),
+            DeribitHttpError::RetryBudgetExceeded(msg) => {
+                to_pyruntime_err(format!("Retry budget exceeded: {msg}"))
+            }
             DeribitHttpError::NetworkError(msg) => {
                 to_pyruntime_err(format!("Network error: {msg}"))
             }
-            DeribitHttpError::UnexpectedStatus { status, body } => {
+            DeribitHttpError::UnexpectedStatus { status, body, .. } => {
                 to_pyruntime_err(format!("Unexpected HTTP status code {status}: {body}"))
             }
             DeribitHttpError::Timeout(msg) => to_pyruntime_err(format!("Request timeout: {msg}")),
+            DeribitHttpError::OperationTimeout { timeout_ms } => {
+                to_pyruntime_err(format!("Timed out after {timeout_ms}ms"))
+            }
             // Validation/configuration errors
             DeribitHttpError::MissingCredentials => {
                 to_pyvalue_err("Missing credentials for authenticated request")
@@ -587,6 +589,7 @@ impl From<DeribitHttpError> for PyErr {
             DeribitHttpError::DeribitError {
                 error_code,
                 message,
+                ..
             } => to_pyvalue_err(format!("Deribit error {error_code}: {message}")),
         }
     }

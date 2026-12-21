@@ -40,8 +40,8 @@ use nautilus_common::{
             SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
             SubscribeInstruments, SubscribeQuotes, SubscribeTrades, TradesResponse,
             UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
-            UnsubscribeQuotes, UnsubscribeTrades, subscribe::SubscribeInstrumentStatus,
-            unsubscribe::UnsubscribeInstrumentStatus,
+            UnsubscribeInstrument, UnsubscribeInstruments, UnsubscribeQuotes, UnsubscribeTrades,
+            subscribe::SubscribeInstrumentStatus, unsubscribe::UnsubscribeInstrumentStatus,
         },
     },
 };
@@ -89,7 +89,10 @@ use crate::{
         credential::resolve_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
-        parse::{bar_spec_to_binance_interval, quote_to_l1_deltas},
+        parse::{
+            bar_spec_to_binance_interval, parse_micros_or_init, parse_millis_or_init,
+            quote_to_l1_deltas,
+        },
         status::{InstrumentStatusCache, publish_refreshed_instruments},
         urls::{get_http_base_url_with_us, get_ws_base_url_with_us},
         websocket::{chain_command, send_book_snapshot},
@@ -135,7 +138,7 @@ pub struct BinanceSpotDataClient {
     http_client: BinanceSpotHttpClient,
     ws_client: SpotWsClient,
     spot_market_data_mode: BinanceSpotMarketDataMode,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -256,7 +259,7 @@ impl BinanceSpotDataClient {
             http_client,
             ws_client,
             spot_market_data_mode,
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token: session_tasks.cancellation_token(),
             session_tasks,
             command_tasks,
@@ -387,7 +390,8 @@ impl BinanceSpotDataClient {
         if let Err(e) = self.finish_tasks().await {
             self.shutdown_errors.push(e.to_string());
         }
-        self.is_connected.store(false, Ordering::Release);
+
+        self.session_established.store(false, Ordering::Release);
 
         if !self.shutdown_errors.is_empty() {
             let errors = std::mem::take(&mut self.shutdown_errors);
@@ -476,7 +480,7 @@ impl BinanceSpotDataClient {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = Self::refresh_instrument_catalog(
+                        if let Err(e) = Self::refresh_instrument_cache(
                             &http,
                             &provider,
                             us,
@@ -502,7 +506,7 @@ impl BinanceSpotDataClient {
     }
 
     #[expect(clippy::too_many_arguments)]
-    async fn refresh_instrument_catalog(
+    async fn refresh_instrument_cache(
         http: &BinanceSpotHttpClient,
         provider: &crate::config::BinanceInstrumentProviderConfig,
         us: bool,
@@ -644,6 +648,16 @@ impl BinanceSpotDataClient {
                                 first_update_id: event.first_book_update_id as u64,
                                 final_update_id: event.last_book_update_id as u64,
                                 prev_final_update_id: None,
+                                ts_event: deltas.as_ref().map_or_else(
+                                    || {
+                                        parse_micros_or_init(
+                                            event.event_time_us,
+                                            "Spot SBE depth diff event time",
+                                            ts_init,
+                                        )
+                                    },
+                                    |deltas| deltas.ts_event,
+                                ),
                                 deltas,
                             };
 
@@ -745,6 +759,16 @@ impl BinanceSpotDataClient {
                                 first_update_id: event.first_update_id,
                                 final_update_id: event.final_update_id,
                                 prev_final_update_id: None,
+                                ts_event: deltas.as_ref().map_or_else(
+                                    || {
+                                        parse_millis_or_init(
+                                            event.event_time,
+                                            "Spot JSON depth event time",
+                                            ts_init,
+                                        )
+                                    },
+                                    |deltas| deltas.ts_event,
+                                ),
                                 deltas,
                             };
 
@@ -980,7 +1004,7 @@ fn parse_spot_depth_snapshot(
     let total_levels = depth.bids.len() + depth.asks.len();
     let mut deltas = Vec::with_capacity(total_levels + 1);
 
-    // REST snapshots carry no event time; book sync stamps the first replayed diff's time
+    // REST snapshots carry no event time, so book sync can use a buffered diff's timestamp
     deltas.push(OrderBookDelta::clear(
         instrument_id,
         sequence,
@@ -1065,7 +1089,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1079,7 +1103,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         self.ws_client.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.book_subscriptions.store(AHashMap::new());
         self.book_deltas.clear();
@@ -1122,7 +1146,7 @@ impl DataClient for BinanceSpotDataClient {
             });
 
         let mut previous_non_trading = None;
-        Self::refresh_instrument_catalog(
+        Self::refresh_instrument_cache(
             &self.http_client,
             &self.config.instrument_provider,
             self.config.us,
@@ -1285,7 +1309,7 @@ impl DataClient for BinanceSpotDataClient {
         }
 
         setup_guard.disarm();
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!("Connected: client_id={}", self.client_id);
         Ok(())
     }
@@ -1301,13 +1325,13 @@ impl DataClient for BinanceSpotDataClient {
         self.ticker_refs.store(AHashMap::new());
         self.book_sync.clear();
 
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
+        self.session_established.load(Ordering::Relaxed)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1365,6 +1389,14 @@ impl DataClient for BinanceSpotDataClient {
 
     fn subscribe_instrument(&mut self, _cmd: SubscribeInstrument) -> anyhow::Result<()> {
         log::debug!("subscribe_instrument: Binance instruments are fetched via HTTP on connect");
+        Ok(())
+    }
+
+    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -2421,7 +2453,7 @@ mod tests {
                     Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS),
                     async move {
                         let keys = vec![request_key; weight as usize];
-                        client.await_rate_limits(Some(&keys)).await;
+                        client.await_rate_limits(Some(&keys)).await.unwrap();
                         permit.commit();
                     },
                 )

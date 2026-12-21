@@ -29,7 +29,7 @@ use nautilus_model::{
     },
     enums::{
         AggressorSide, AssetClass, BarAggregation, BookAction, LiquiditySide, OrderSide,
-        OrderStatus, OrderType, RecordFlag, TimeInForce, TriggerType,
+        OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, InstrumentId, OrderListId, Symbol, TradeId, Venue, VenueOrderId},
     instruments::{
@@ -257,7 +257,7 @@ pub(crate) fn price_at_precision(price: Price, precision: u8) -> Option<Price> {
 
 /// Returns whether an instrument parse error reports a non-trading venue status.
 ///
-/// Non-trading symbols are routine in full-catalog loads, so callers demote
+/// Non-trading symbols are routine in full instrument loads, so callers demote
 /// these skips to debug unless the symbol was explicitly selected.
 #[must_use]
 pub(crate) fn is_not_trading_error(error: &anyhow::Error) -> bool {
@@ -287,10 +287,10 @@ pub(crate) fn should_warn_on_instrument_parse_error(
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or delivery contract.
-/// - A TRADIFI_PERPETUAL underlying type is missing or unsupported.
+/// - A `TRADIFI_PERPETUAL` underlying type is missing or unsupported.
 pub fn parse_usdm_instrument(
     symbol: &BinanceFuturesUsdSymbol,
     ts_event: UnixNanos,
@@ -469,7 +469,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The contract type is not a supported perpetual or quarterly delivery contract.
 /// - The contract is not in TRADING status.
@@ -486,6 +486,14 @@ pub(crate) fn parse_coinm_instrument_with_fees(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
+    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
+        anyhow::bail!(
+            "Symbol '{}' is not trading (status: {:?})",
+            symbol.symbol,
+            symbol.contract_status
+        );
+    }
+
     let is_perpetual = symbol.contract_type == CONTRACT_TYPE_PERPETUAL;
     let is_delivery = matches!(
         symbol.contract_type.as_str(),
@@ -497,14 +505,6 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             "Unsupported COIN-M contract type '{}' for symbol '{}'",
             symbol.contract_type,
             symbol.symbol,
-        );
-    }
-
-    if symbol.contract_status != Some(BinanceContractStatus::Trading) {
-        anyhow::bail!(
-            "Symbol '{}' is not trading (status: {:?})",
-            symbol.symbol,
-            symbol.contract_status
         );
     }
 
@@ -669,10 +669,10 @@ pub(crate) fn account_balance_from_free_locked(
 ///
 /// # Examples
 ///
-/// - ETHUSDC tick_size: mantissa=1_000_000, exp=-8 → 0.01 → precision=2
-/// - DOGEUSDT tick_size: mantissa=1_000, exp=-8 → 0.00001 → precision=5
-/// - SHIBUSDT tick_size: mantissa=1, exp=-8 → 0.00000001 → precision=8
-/// - BTCTRY tick_size: mantissa=100_000_000, exp=-8 → 1.0 → precision=0
+/// - ETHUSDC `tick_size`: `mantissa=1_000_000`, exp=-8 → 0.01 → precision=2
+/// - DOGEUSDT `tick_size`: `mantissa=1_000`, exp=-8 → 0.00001 → precision=5
+/// - SHIBUSDT `tick_size`: `mantissa=1`, exp=-8 → 0.00000001 → precision=8
+/// - BTCTRY `tick_size`: `mantissa=100_000_000`, exp=-8 → 1.0 → precision=0
 fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     if mantissa == 0 {
         return 0;
@@ -687,7 +687,7 @@ fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     (-exponent - trailing_zeros).max(0) as u8
 }
 
-/// Parses an SBE price filter into tick_size, max_price, min_price.
+/// Parses an SBE price filter into `tick_size`, `max_price`, `min_price`.
 fn parse_sbe_price_filter(
     filter: &BinancePriceFilterSbe,
 ) -> anyhow::Result<(Price, Option<Price>, Option<Price>)> {
@@ -719,7 +719,7 @@ fn parse_sbe_price_filter(
     Ok((tick_size, max_price, min_price))
 }
 
-/// Parses an SBE lot size filter into step_size, max_qty, min_qty.
+/// Parses an SBE lot size filter into `step_size`, `max_qty`, `min_qty`.
 fn parse_sbe_lot_size_filter(
     filter: &BinanceLotSizeFilterSbe,
 ) -> anyhow::Result<(Quantity, Option<Quantity>, Option<Quantity>)> {
@@ -754,12 +754,12 @@ fn parse_sbe_lot_size_filter(
     Ok((step_size, max_qty, min_qty))
 }
 
-/// Parses a Binance Spot SBE symbol into a Nautilus CurrencyPair instrument.
+/// Parses a Binance Spot SBE symbol into a Nautilus `CurrencyPair` instrument.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - Required filter values are missing (PRICE_FILTER, LOT_SIZE).
+/// - Required filter values are missing (`PRICE_FILTER`, `LOT_SIZE`).
 /// - Price or quantity values cannot be parsed.
 /// - The symbol is not actively trading.
 pub fn parse_spot_instrument_sbe(
@@ -1035,7 +1035,7 @@ fn optional_decimal_quantity(
     Ok(Some(Quantity::from_decimal_dp(decimal, precision)?))
 }
 
-/// Parses Binance SBE trades into Nautilus TradeTick objects.
+/// Parses Binance SBE trades into Nautilus `TradeTick` objects.
 ///
 /// Uses mantissa/exponent encoding from SBE to construct proper Price and Quantity.
 ///
@@ -1604,6 +1604,12 @@ pub fn parse_klines_to_bars(
 pub fn bar_spec_to_binance_interval(
     bar_spec: BarSpecification,
 ) -> anyhow::Result<BinanceKlineInterval> {
+    anyhow::ensure!(
+        !matches!(bar_spec.price_type, PriceType::Mark | PriceType::Index),
+        "Binance trade klines do not support {} bars",
+        bar_spec.price_type
+    );
+
     let step = bar_spec.step.get();
     let interval = match bar_spec.aggregation {
         BarAggregation::Second => match step {
@@ -2529,7 +2535,8 @@ mod tests {
         let usdm_err = parse_usdm_instrument(&usdm, ts, ts).unwrap_err();
 
         let mut coinm = sample_coinm_symbol();
-        coinm.contract_status = Some(BinanceContractStatus::TradingHalt);
+        coinm.contract_status = Some(BinanceContractStatus::Delivering);
+        coinm.contract_type = "CURRENT_QUARTER DELIVERING".to_string();
         let coinm_err = parse_coinm_instrument(&coinm, ts, ts).unwrap_err();
 
         for error in [&sbe_err, &json_err, &usdm_err, &coinm_err] {
@@ -2896,6 +2903,19 @@ mod tests {
             let bar_spec = make_bar_spec(step, aggregation);
             let result = bar_spec_to_binance_interval(bar_spec).unwrap();
             assert_eq!(result, expected);
+        }
+
+        #[rstest]
+        #[case(PriceType::Mark)]
+        #[case(PriceType::Index)]
+        fn test_binance_interval_rejects_reference_candles(#[case] price_type: PriceType) {
+            let spec = BarSpecification::new(1, BarAggregation::Minute, price_type);
+            let error = bar_spec_to_binance_interval(spec).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                format!("Binance trade klines do not support {price_type} bars")
+            );
         }
 
         #[rstest]

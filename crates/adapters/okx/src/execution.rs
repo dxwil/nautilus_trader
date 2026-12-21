@@ -91,8 +91,7 @@ use crate::{
         },
         enums::{
             OKXAdvanceOrderType, OKXAlgoOrderType, OKXChaseType, OKXInstrumentType, OKXMarginMode,
-            OKXPositionMode, OKXPositionSide, OKXTradeMode, OKXTriggerType,
-            conditional_order_to_algo_type, is_advance_algo_order,
+            OKXPositionMode, OKXPositionSide, OKXTradeMode, OKXTriggerType, is_advance_algo_order,
         },
         failure::{classify_okx_http_failure, classify_okx_venue_code, classify_okx_ws_failure},
         models::OKXChaseParams,
@@ -702,14 +701,6 @@ impl OKXExecutionClient {
         let price = context.price;
         let is_reduce_only = context.is_reduce_only;
 
-        let tgt_ccy = okx_algo_target_currency(
-            okx_instrument_type_from_symbol(instrument_id.symbol.as_str()),
-            trade_mode,
-            order_side,
-            order_type,
-            context.is_quote_quantity,
-        )?;
-
         let trailing_offset = order.trailing_offset();
         let trailing_offset_type = order.trailing_offset_type();
         let activation_price = order.activation_price();
@@ -744,43 +735,42 @@ impl OKXExecutionClient {
             (None, None)
         };
 
-        let algo_order_type = if close_fraction.is_some() || tgt_ccy.is_some() {
-            OKXAlgoOrderType::Conditional
-        } else {
-            conditional_order_to_algo_type(order_type)?
-        };
-
-        self.ws_dispatch_state.algo_order_states.insert(
+        let request = OKXHttpClient::algo_order_request(
+            instrument_id,
+            trade_mode,
             client_order_id,
-            AlgoOrderState {
-                order_type: algo_order_type,
-                ts_last: UnixNanos::default(),
-                advance_ord_type: algo_execution.advance_ord_type(),
-            },
+            order_side,
+            order_type,
+            quantity,
+            context.is_quote_quantity,
+            trigger_price,
+            trigger_type,
+            price,
+            reduce_only,
+            position_side,
+            close_fraction,
+            callback_ratio,
+            callback_spread,
+            activation_price,
+            algo_execution.advance_ord_type(),
         );
+
+        if let Ok(request) = &request {
+            self.ws_dispatch_state.algo_order_states.insert(
+                client_order_id,
+                AlgoOrderState {
+                    order_type: request.ord_type,
+                    ts_last: UnixNanos::default(),
+                    advance_ord_type: request.advance_ord_type.clone(),
+                },
+            );
+        }
 
         self.ws_dispatch_state.track_order_context(context);
         let dispatch_state = Arc::clone(&self.ws_dispatch_state);
 
         self.spawn_task("submit_algo_order", async move {
-            let result = match OKXHttpClient::algo_order_request(
-                instrument_id,
-                trade_mode,
-                client_order_id,
-                order_side,
-                order_type,
-                quantity,
-                context.is_quote_quantity,
-                trigger_price,
-                trigger_type,
-                price,
-                reduce_only,
-                position_side,
-                close_fraction,
-                callback_ratio,
-                callback_spread,
-                activation_price,
-            ) {
+            let result = match request {
                 Ok(mut request) => {
                     algo_execution.apply_to(&mut request);
                     http_client.place_algo_order(request).await
@@ -1230,7 +1220,7 @@ impl OKXExecutionClient {
         self.session_tasks.begin_shutdown();
         self.ws_private.begin_shutdown();
         self.ws_business.begin_shutdown();
-        self.core.set_disconnected();
+        self.core.clear_session_established();
         self.unregister_stream_instruments();
     }
 
@@ -1726,7 +1716,7 @@ impl OKXExecutionClient {
             .await
             .context("failed to close business websocket");
 
-        self.core.set_disconnected();
+        self.core.clear_session_established();
 
         let mut errors = Vec::new();
         if let Some(failure) = self.stream_state.take_failure() {
@@ -1780,7 +1770,7 @@ fn derive_trade_mode_for_instrument(
 #[async_trait(?Send)]
 impl ExecutionClient for OKXExecutionClient {
     fn is_connected(&self) -> bool {
-        self.core.is_connected() && self.stream_state.is_healthy()
+        self.core.session_established() && self.stream_state.is_healthy()
     }
 
     fn client_id(&self) -> ClientId {
@@ -1873,14 +1863,14 @@ impl ExecutionClient for OKXExecutionClient {
             });
         }
 
-        self.core.set_connected();
+        self.core.set_session_established();
         setup_guard.disarm();
         log::info!("Connected: client_id={}", self.core.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_disconnected()
+        if !self.core.session_established()
             && self.pending_tasks.is_empty()
             && self.session_tasks.is_empty()
             && !self.ws_private.has_task()
@@ -2529,8 +2519,8 @@ impl ExecutionClient for OKXExecutionClient {
                 let denied = invalid
                     .iter()
                     .find(|(client_order_id, _)| client_order_id == &order.client_order_id())
-                    .map_or_else(
-                        || OrderDeniedReason::OrderListDenied { order_list_id },
+                    .map_or(
+                        OrderDeniedReason::OrderListDenied { order_list_id },
                         |(_, reason)| reason.clone(),
                     );
                 self.emitter.emit_order_denied(order, &denied.to_string());
@@ -3187,7 +3177,6 @@ impl OKXExecutionClient {
             .map(|report| report.instrument_id)
             .chain(fill_reports.iter().map(|report| report.instrument_id))
             .collect();
-        let instrument_types = self.instrument_types();
         let mut hedging_instrument_ids = AHashSet::new();
         let mut hedging_positions = AHashMap::new();
 
@@ -3209,7 +3198,9 @@ impl OKXExecutionClient {
                     )
                 }))
             {
-                if let Some(position_id) = position_id {
+                if let Some(position_id) =
+                    position_id.filter(|_| self.provides_bulk_position_coverage(instrument_id))
+                {
                     hedging_positions.insert((instrument_id, position_id), precision);
                 }
             }
@@ -3230,9 +3221,7 @@ impl OKXExecutionClient {
                 }
 
                 if self.position_mode == OKXPositionMode::LongShortMode
-                    && instrument_types.contains(&okx_instrument_type_from_symbol(
-                        position.instrument_id.symbol.as_str(),
-                    ))
+                    && self.provides_bulk_position_coverage(position.instrument_id)
                     && [OKXPositionSide::Long, OKXPositionSide::Short]
                         .iter()
                         .any(|side| {
@@ -3267,7 +3256,7 @@ impl OKXExecutionClient {
         }
 
         instrument_ids.retain(|instrument_id| {
-            if self.http_client.is_spread(*instrument_id)
+            if !self.provides_bulk_position_coverage(*instrument_id)
                 || hedging_instrument_ids.contains(instrument_id)
                 || position_reports
                     .iter()
@@ -4249,8 +4238,6 @@ impl AlgoOrderExecution {
     }
 
     fn apply_to(self, request: &mut OKXPlaceAlgoOrderRequest) {
-        request.advance_ord_type = self.advance_ord_type();
-
         match self {
             Self::Standard => {}
             Self::Chase(params) => {
@@ -5966,24 +5953,100 @@ mod tests {
     }
 
     #[rstest]
-    #[case::stop_limit(OrderType::StopLimit, OKXAlgoOrderType::Trigger)]
-    #[case::stop_market(OrderType::StopMarket, OKXAlgoOrderType::Trigger)]
-    #[case::touched_limit(OrderType::LimitIfTouched, OKXAlgoOrderType::Trigger)]
-    #[case::touched_market(OrderType::MarketIfTouched, OKXAlgoOrderType::Trigger)]
-    #[case::sl_limit(OrderType::StopLimit, OKXAlgoOrderType::Conditional)]
-    #[case::sl_market(OrderType::StopMarket, OKXAlgoOrderType::Conditional)]
-    #[case::tp_limit(OrderType::LimitIfTouched, OKXAlgoOrderType::Conditional)]
-    #[case::tp_market(OrderType::MarketIfTouched, OKXAlgoOrderType::Conditional)]
+    #[case::net_futures(
+        "BTC-USDT-250328.OKX",
+        None,
+        None,
+        OKXAlgoOrderType::Conditional,
+        Some(true)
+    )]
+    #[case::hedge_swap(
+        "BTC-USDT-SWAP.OKX",
+        Some(PositionSide::Long),
+        None,
+        OKXAlgoOrderType::Trigger,
+        None
+    )]
+    #[case::chase_swap(
+        "BTC-USDT-SWAP.OKX",
+        None,
+        Some(OKXAdvanceOrderType::Chase),
+        OKXAlgoOrderType::Trigger,
+        Some(true)
+    )]
+    fn test_reduce_only_algo_order_routes(
+        #[case] instrument: &str,
+        #[case] position_side: Option<PositionSide>,
+        #[case] advance_ord_type: Option<OKXAdvanceOrderType>,
+        #[case] expected_algo_type: OKXAlgoOrderType,
+        #[case] expected_reduce_only: Option<bool>,
+    ) {
+        let request = OKXHttpClient::algo_order_request(
+            InstrumentId::from(instrument),
+            OKXTradeMode::Cross,
+            ClientOrderId::from("OREDUCEONLY"),
+            OrderSide::Sell,
+            OrderType::StopMarket,
+            Quantity::from("0.03"),
+            false,
+            Some(Price::from("55000.0")),
+            Some(TriggerType::MarkPrice),
+            None,
+            Some(true),
+            position_side,
+            None,
+            None,
+            None,
+            None,
+            advance_ord_type.clone(),
+        )
+        .unwrap();
+
+        assert_eq!(request.ord_type, expected_algo_type);
+        assert_eq!(request.sz.as_deref(), Some("0.03"));
+        assert_eq!(request.reduce_only, expected_reduce_only);
+        assert_eq!(request.advance_ord_type, advance_ord_type);
+        assert_eq!(request.pos_side, position_side.map(Into::into));
+
+        if expected_algo_type == OKXAlgoOrderType::Conditional {
+            assert_eq!(request.sl_trigger_px.as_deref(), Some("55000.0"));
+            assert_eq!(request.sl_ord_px.as_deref(), Some("-1"));
+            assert_eq!(request.sl_trigger_px_type, Some(OKXTriggerType::Mark));
+            assert_eq!(request.trigger_px, None);
+        } else {
+            assert_eq!(request.trigger_px.as_deref(), Some("55000.0"));
+            assert_eq!(request.trigger_px_type, Some(OKXTriggerType::Mark));
+            assert_eq!(request.sl_trigger_px, None);
+            assert_eq!(request.sl_ord_px, None);
+        }
+    }
+
+    #[rstest]
+    #[case::stop_limit(OrderType::StopLimit, OKXAlgoOrderType::Trigger, false)]
+    #[case::stop_market(OrderType::StopMarket, OKXAlgoOrderType::Trigger, false)]
+    #[case::touched_limit(OrderType::LimitIfTouched, OKXAlgoOrderType::Trigger, false)]
+    #[case::touched_market(OrderType::MarketIfTouched, OKXAlgoOrderType::Trigger, false)]
+    #[case::sl_limit(OrderType::StopLimit, OKXAlgoOrderType::Conditional, false)]
+    #[case::sl_market(OrderType::StopMarket, OKXAlgoOrderType::Conditional, false)]
+    #[case::tp_limit(OrderType::LimitIfTouched, OKXAlgoOrderType::Conditional, false)]
+    #[case::tp_market(OrderType::MarketIfTouched, OKXAlgoOrderType::Conditional, false)]
+    #[case::sized_sl_limit(OrderType::StopLimit, OKXAlgoOrderType::Conditional, true)]
+    #[case::sized_sl_market(OrderType::StopMarket, OKXAlgoOrderType::Conditional, true)]
+    #[case::sized_tp_limit(OrderType::LimitIfTouched, OKXAlgoOrderType::Conditional, true)]
+    #[case::sized_tp_market(OrderType::MarketIfTouched, OKXAlgoOrderType::Conditional, true)]
     #[tokio::test]
     async fn test_modify_algo_order_http(
         #[case] order_type: OrderType,
         #[case] algo_type: OKXAlgoOrderType,
+        #[case] sized_reduce_only: bool,
         #[values("all", "trigger", "quantity")] amendment: &str,
         #[values(("0", "0"), ("0", "51000"), ("0", "50004"), ("1", "51000"), ("1", "50004"))]
         response: (&'static str, &'static str),
     ) {
         let (code, s_code) = response;
         let (client, cache) = build_test_exec_client_with_cache();
+        let limit = matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched);
+        let stop = matches!(order_type, OrderType::StopLimit | OrderType::StopMarket);
         let (submit_tx, mut submit_rx) = tokio::sync::mpsc::unbounded_channel();
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -6043,6 +6106,7 @@ mod tests {
             .price(Price::from("54900.0"))
             .trigger_price(Price::from("55000.0"))
             .trigger_type(TriggerType::MarkPrice)
+            .reduce_only(sized_reduce_only)
             .build();
         let accepted = TestOrderEventStubs::accepted(
             &order,
@@ -6062,7 +6126,7 @@ mod tests {
             UnixNanos::default(),
         );
 
-        if algo_type == OKXAlgoOrderType::Conditional {
+        if algo_type == OKXAlgoOrderType::Conditional && !sized_reduce_only {
             let params = Params::new([("close_fraction".into(), Value::String("1".into()))].into());
             submit.params = Some(params);
         }
@@ -6076,6 +6140,11 @@ mod tests {
             submitted["ordType"],
             serde_json::to_value(algo_type).unwrap()
         );
+
+        if sized_reduce_only {
+            assert_sized_conditional_order(&submitted, stop, limit);
+        }
+
         wait_until_async(
             || async { client.pending_tasks.is_empty() },
             Duration::from_secs(5),
@@ -6087,7 +6156,6 @@ mod tests {
         ));
         assert!(event_rx.try_recv().is_err());
         cache.borrow_mut().update_order(&accepted).unwrap();
-        let limit = matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched);
         client
             .modify_order(ModifyOrder::new(
                 TraderId::from("TESTER-001"),
@@ -6116,7 +6184,7 @@ mod tests {
 
         let (trigger_field, type_field, price_field) = if algo_type == OKXAlgoOrderType::Trigger {
             ("newTriggerPx", "newTriggerPxType", "newOrdPx")
-        } else if matches!(order_type, OrderType::StopLimit | OrderType::StopMarket) {
+        } else if stop {
             ("newSlTriggerPx", "newSlTriggerPxType", "newSlOrdPx")
         } else {
             ("newTpTriggerPx", "newTpTriggerPxType", "newTpOrdPx")
@@ -6154,6 +6222,21 @@ mod tests {
 
         assert!(event_rx.try_recv().is_err());
         server.abort();
+    }
+
+    fn assert_sized_conditional_order(request: &Value, stop: bool, limit: bool) {
+        let leg = if stop { "sl" } else { "tp" };
+
+        let order_px = if limit { "54900.0" } else { "-1" };
+
+        assert_eq!(request["sz"], "0.03");
+        assert_eq!(request["reduceOnly"], true);
+        assert_eq!(request.get("closeFraction"), None);
+        assert_eq!(request.get("triggerPx"), None);
+        assert_eq!(request.get("orderPx"), None);
+        assert_eq!(request[format!("{leg}TriggerPx")], "55000.0");
+        assert_eq!(request[format!("{leg}TriggerPxType")], "mark");
+        assert_eq!(request[format!("{leg}OrdPx")], order_px);
     }
 
     #[rstest]
@@ -9845,17 +9928,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OKXPositionSide::Long, OrderSide::Sell)]
-    #[case(OKXPositionSide::Short, OrderSide::Buy)]
+    #[case::covered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Swap)]
+    #[case::covered_short(OKXPositionSide::Short, OrderSide::Buy, OKXInstrumentType::Swap)]
+    #[case::uncovered_long(OKXPositionSide::Long, OrderSide::Sell, OKXInstrumentType::Futures)]
     fn test_missing_hedge_history_leg_reports_flat(
         #[case] leg: OKXPositionSide,
         #[case] closing_side: OrderSide,
+        #[case] configured_type: OKXInstrumentType,
         #[values("order", "fill", "both")] source: &str,
         #[values(false, true)] other_leg_present: bool,
     ) {
         let mut client = build_test_exec_client();
         client.position_mode = OKXPositionMode::LongShortMode;
-        client.config.instrument_types = vec![OKXInstrumentType::Swap];
+        client.config.instrument_types = vec![configured_type];
         let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
         let position_id = venue_position_id(instrument_id, leg).unwrap();
         let ts_init = UnixNanos::from(98765);
@@ -9918,7 +10003,13 @@ mod tests {
             vec![]
         };
 
+        let original_reports = reports.clone();
         client.add_flat_derivative_position_reports(&orders, &fills, &mut reports, ts_init);
+
+        if configured_type != OKXInstrumentType::Swap {
+            assert_eq!(reports, original_reports);
+            return;
+        }
 
         assert_eq!(reports.len(), 1 + usize::from(other_leg_present));
         let report = reports.last().unwrap();

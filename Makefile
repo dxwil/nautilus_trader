@@ -1,5 +1,4 @@
 # Variables
-# -----------------------------------------------------------------------------
 PROJECT?=nautechsystems/nautilus_trader
 REGISTRY?=ghcr.io/
 IMAGE?=$(REGISTRY)$(PROJECT)
@@ -22,9 +21,10 @@ RUST_CODE_ANALYSIS_VERSION = $(shell bash scripts/cargo-tool-version.sh rust-cod
 CBINDGEN_VERSION = $(shell bash scripts/cargo-tool-version.sh cbindgen)
 FLAMEGRAPH_VERSION = $(shell bash scripts/cargo-tool-version.sh flamegraph)
 LYCHEE_VERSION = $(shell bash scripts/cargo-tool-version.sh lychee)
+
 # Shared and NautilusTrader-specific tool versions
 PREK_VERSION = $(shell bash scripts/tool-version.sh prek)
-NIGHTLY_TOOLCHAIN = $(shell bash scripts/tool-version.sh miri) # Pinned nightly, shared with Miri
+NIGHTLY_TOOLCHAIN = $(shell bash scripts/tool-version.sh miri)
 DOCSRS_TOOLCHAIN = $(shell bash scripts/tool-version.sh nightly)
 SOCKET_CLI_VERSION = $(shell bash scripts/tool-version.sh socket-cli)
 TOKEI_VERSION = $(shell bash scripts/tool-version.sh tokei)
@@ -148,7 +148,6 @@ PY_STUB_INPUT_LIST_COMMAND = { \
 	printf '%s\n' .cargo/config.toml Cargo.lock Cargo.toml Makefile rust-toolchain.toml \
 		python/generate_docstrings.py python/generate_stubs.py python/pyproject.toml python/uv.lock; \
 	find crates -type f \( -name '*.rs' -o -name Cargo.toml \); \
-	find patches/pyo3-stub-gen -type f; \
 	find python/nautilus_trader -type f \( -name '*.py' -o -name '*.pyi' \); \
 }
 # Collect stub prerequisites only when Make can reach the stamp
@@ -209,13 +208,15 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 # clippy reports it under this selection.
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
-	-p nautilus-network -p nautilus-execution -p nautilus-live
+	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic -p nautilus-gridnews
 SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
 	package(nautilus-network) + \
 	package(nautilus-execution) + \
+	package(nautilus-aperiodic) + \
+	package(nautilus-gridnews) + \
 	(package(nautilus-live) & test(test_startup_reconciliation_times_out_waiting_for_mass_status)) + \
 	(package(nautilus-live) & $(SIM_MODULE_FILTER)) + \
 	(package(nautilus-live) & test(~task::tests)) + \
@@ -283,12 +284,13 @@ CORE_CRATES := nautilus-analysis nautilus-backtest nautilus-common nautilus-core
     nautilus-system nautilus-testkit nautilus-trading
 
 # Crates tested in the workspace-compiled adapter lane
-ADAPTER_CRATES := nautilus-architect-ax nautilus-betfair nautilus-binance \
+ADAPTER_CRATES := nautilus-aperiodic nautilus-architect-ax nautilus-betfair nautilus-binance \
     nautilus-blockchain nautilus-bybit nautilus-cli \
     nautilus-coinapi nautilus-coinbase nautilus-databento nautilus-deribit nautilus-derive \
-    nautilus-dydx nautilus-finfeed nautilus-hyperliquid nautilus-interactive-brokers nautilus-kalshi \
-    nautilus-kraken nautilus-lighter nautilus-okx nautilus-polymarket nautilus-pyo3 \
-    nautilus-sandbox nautilus-tardis
+    nautilus-dydx nautilus-finfeed nautilus-gridnews nautilus-hyperliquid \
+    nautilus-interactive-brokers nautilus-kalshi nautilus-kraken nautilus-lighter \
+    nautilus-okx nautilus-polymarket nautilus-pyo3 \
+    nautilus-pyo3-stubgen nautilus-sandbox nautilus-tardis pyo3-stub-gen pyo3-stub-gen-derive
 
 # Workspace members without Rust test functions:
 # nautilus-trader is the container library, and nautilus-tutorials has a binary
@@ -683,6 +685,8 @@ install-uv:  #-- Install or upgrade uv to the version pinned in the shared tool 
 
 .PHONY: install-tools
 install-tools: check-binstall-installed install-uv  #-- Install required development tools at shared and local pinned versions
+	toolchain=$$(bash scripts/rust-toolchain.sh) && \
+		rustup component add --toolchain "$$toolchain" clippy rust-analyzer
 	cargo binstall cargo-binstall --version $(CARGO_BINSTALL_VERSION) --no-confirm --locked \
 	&& bash scripts/install-security-tools.sh \
 	&& cargo install cargo-codspeed --version $(CARGO_CODSPEED_VERSION) --locked \
@@ -698,6 +702,11 @@ install-tools: check-binstall-installed install-uv  #-- Install required develop
 	&& cargo install rust-code-analysis-cli --version $(RUST_CODE_ANALYSIS_VERSION) --locked \
 	&& cargo install tokei --version $(TOKEI_VERSION) --locked \
 	&& cargo binstall prek --version $(PREK_VERSION) --no-confirm --locked
+
+.PHONY: install-nightly-tools
+install-nightly-tools:  #-- Install the pinned nightly toolchain for Miri and Clippy
+	rustup toolchain install "$(NIGHTLY_TOOLCHAIN)" --profile minimal \
+		--component clippy,miri,rust-src --no-self-update
 
 #== Security
 
@@ -752,6 +761,7 @@ docs-rust: check-cargo-cooldown  #-- Build Rust documentation with cargo doc
 check-docsrs: export DOCS_RS=1
 check-docsrs: export RUSTDOCFLAGS=--cfg docsrs -D warnings
 check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation builds for docs.rs compatibility
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
 		--features example-databento,examples,ffi,high-precision,host \
@@ -766,11 +776,8 @@ MARKDOWNLINT_VERSION := $(shell awk '\
 	found && /^[[:space:]]*rev:[[:space:]]*/ { sub(/^v/, "", $$2); print $$2; exit } \
 ' .pre-commit-config.yaml)
 MARKDOWNLINT ?= npx --yes markdownlint-cli2@$(MARKDOWNLINT_VERSION)
-# File sets mirror the pre-commit scopes: the global patches exclusion for both,
-# plus the markdownlint hook's own exclusions for the linter.
-MARKDOWN_FILES = $(shell git ls-files '*.md' | grep -v '^patches/pyo3-stub-gen/')
-MARKDOWNLINT_FILES = $(shell git ls-files '*.md' | \
-	grep -vE '^(patches/pyo3-stub-gen/|CLA\.md$$|RELEASES\.md$$)')
+MARKDOWN_FILES = $(shell git ls-files '*.md')
+MARKDOWNLINT_FILES = $(filter-out CLA.md RELEASES.md,$(MARKDOWN_FILES))
 
 .PHONY: check-markdown
 check-markdown:  #-- Lint Markdown with markdownlint-cli2 and check table delimiter padding
@@ -796,7 +803,10 @@ LYCHEE_FLAGS = \
 .PHONY: check-docs-links
 check-docs-links:  #-- Check for broken links in documentation (periodic audit)
 	$(info $(M) Checking documentation links)
-	@git ls-files -- '*.rs' ':(exclude)patches/**' \
+	@git ls-files -- '*.rs' ':(exclude)patches/**' ':(exclude)crates/pyo3-stubgen/src/derive/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate/**' ':(exclude)crates/pyo3-stubgen/src/metadata/**' \
+		':(exclude)crates/pyo3-stubgen/src/generate.rs' ':(exclude)crates/pyo3-stubgen/src/pyproject.rs' \
+		':(exclude)crates/pyo3-stubgen/src/rule_name.rs' ':(exclude)crates/pyo3-stubgen/tests/**' \
 		| python3 -B scripts/extract-doc-links.py $(DOC_LINKS)
 	@status=0; \
 	lychee $(LYCHEE_FLAGS) \
@@ -969,6 +979,7 @@ test-scripts: export CI = true
 test-scripts:  #-- Run repository script tests
 	$(info $(M) Running script tests...)
 	$(call run_script_test,bash .pre-commit-hooks/test_cargo_machete.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_banner_comments.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_cargo_conventions.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_comparison_locale.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_copyright_year.bash)
@@ -990,7 +1001,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-wheel-isolation.bash)
 	$(call run_script_test,bash scripts/ci/test-python-isolation-setup.bash)
 	$(call run_script_test,bash scripts/ci/test-check-docker-toolchain-pins.bash)
-	$(call run_script_test,bash scripts/ci/test-check-miri-toolchain.bash)
+	$(call run_script_test,bash scripts/ci/test-check-nightly-toolchain.bash)
 	$(call run_script_test,bash scripts/ci/test-check-nightly-merge-status.bash)
 	$(call run_script_test,bash scripts/ci/test-check-python-result.bash)
 	$(call run_script_test,bash scripts/ci/test-check-workspace-test-coverage.bash)
@@ -1196,9 +1207,8 @@ cargo-test-coverage: check-cargo-cooldown check-nextest-installed check-llvm-cov
 cargo-test-coverage:  #-- Run Rust tests with coverage reporting
 	$(TEST_ENV) cargo llvm-cov nextest --locked --workspace --lib --tests --features "$(CARGO_FEATURES)"
 
-# -----------------------------------------------------------------------------
 # Library tests for a single crate
-# -----------------------------------------------------------------------------
+#
 # Invoke as:
 #   make cargo-test-crate-<crate_name>
 # Examples:
@@ -1207,7 +1217,6 @@ cargo-test-coverage:  #-- Run Rust tests with coverage reporting
 #
 # Enables all crate features except extension-module (which requires a Python
 # interpreter at link time). Feature list is resolved by crate-test-features.sh.
-# -----------------------------------------------------------------------------
 
 .PHONY: cargo-test-crate-%
 cargo-test-crate-%: export RUST_BACKTRACE=1
@@ -1232,9 +1241,8 @@ cargo-test-coverage-crate-html-%: check-nextest-installed check-llvm-cov-install
 cargo-test-coverage-crate-html-%: check-cargo-cooldown  #-- Run coverage for specific crate with HTML report (usage: make cargo-test-coverage-crate-html-<crate_name>)
 	$(TEST_ENV) cargo llvm-cov nextest --locked --lib $(FAIL_FAST_FLAG) --cargo-profile nextest -p $* $(if $(FEATURES),--features "$(FEATURES)") --html --open
 
-# -----------------------------------------------------------------------------
 # Miri (UB detection)
-# -----------------------------------------------------------------------------
+#
 # Runs library and selected integration tests under Miri to detect undefined
 # behavior: invalid pointer operations, aliasing violations (Stacked/Tree
 # Borrows), uninitialised reads, and unsound `unsafe` impls. Requires a nightly
@@ -1250,7 +1258,6 @@ cargo-test-coverage-crate-html-%: check-cargo-cooldown  #-- Run coverage for spe
 # so tests that read environment variables (e.g. PATH probes) work. Most runs
 # use strict provenance; the collections slice uses permissive provenance to
 # match arc-swap's Miri policy.
-# -----------------------------------------------------------------------------
 
 # Override these on the command line if needed, e.g.:
 #   make cargo-miri-core MIRI_TOOLCHAIN=nightly
@@ -1297,7 +1304,7 @@ MIRI_PLUGIN_MANIFEST_FILTER ?= -E 'test(/^manifest::/)'
 
 .PHONY: check-miri-toolchain
 check-miri-toolchain:
-	$(Q)bash scripts/ci/check-miri-toolchain.bash
+	$(Q)bash scripts/ci/check-nightly-toolchain.bash miri
 
 .PHONY: check-miri-installed
 check-miri-installed: check-miri-toolchain
@@ -1369,10 +1376,8 @@ cargo-miri: check-cargo-cooldown  #-- Run Miri across the in-scope foundational 
 	$(MAKE) cargo-miri-model
 	$(MAKE) cargo-miri-plugin
 
-#------------------------------------------------------------------------------
 # Benchmarks
-#------------------------------------------------------------------------------
-
+#
 # List of crates whose criterion/iai benches run in the performance workflow
 CI_BENCH_CRATES := nautilus-core nautilus-model nautilus-common \
 	nautilus-execution nautilus-backtest nautilus-live
@@ -1380,7 +1385,7 @@ CI_BENCH_CRATES := nautilus-core nautilus-model nautilus-common \
 # CodSpeed excludes iai, iter_custom, with_filter, OS-dependent, and concurrent benchmarks
 CODSPEED_BENCH_CRATES := nautilus-core nautilus-model nautilus-common nautilus-execution
 CODSPEED_BENCH_TARGETS := \
-	datetime stack_str identifier_comparison decimal_deserialization hash_map hex \
+	datetime math stack_str identifier_comparison decimal_deserialization hash_map hex \
 	to_snake_case urlencoding \
 	greeks_criterion black_scholes_criterion fixed_precision_criterion \
 	f64_vs_decimal_to_price_quantity money_criterion price_criterion quantity_criterion \

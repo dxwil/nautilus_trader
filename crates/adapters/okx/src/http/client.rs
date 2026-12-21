@@ -62,7 +62,7 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggregationSource, BarAggregation, BookAction, BookType, OrderSide,
-        OrderStatus, OrderType, PositionSide, RecordFlag, TimeInForce, TriggerType,
+        OrderStatus, OrderType, PositionSide, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     events::{AccountState, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
@@ -92,29 +92,31 @@ use super::{
         OKXAmendAlgoOrderResponse, OKXAmendOrderRequest, OKXAttachAlgoOrdRequest,
         OKXCancelAlgoOrderRequest, OKXCancelAlgoOrderResponse, OKXCancelAllSpreadOrdersRequest,
         OKXCancelOrderRequest, OKXCancelOrderResponse, OKXCancelSpreadOrderRequest,
-        OKXEventContractEvent, OKXEventContractMarket, OKXEventContractSeries, OKXFeeRate,
-        OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice, OKXOptionSummary, OKXOrderAlgo,
-        OKXOrderBookSnapshot, OKXOrderHistory, OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse,
-        OKXPlaceOrderRequest, OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition,
-        OKXPositionHistory, OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime,
-        OKXSpread, OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
+        OKXDeltaHedgeCurrency, OKXEventContractEvent, OKXEventContractMarket,
+        OKXEventContractSeries, OKXFeeRate, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
+        OKXOptionSummary, OKXOrderAlgo, OKXOrderBookSnapshot, OKXOrderHistory,
+        OKXPlaceAlgoOrderRequest, OKXPlaceAlgoOrderResponse, OKXPlaceOrderRequest,
+        OKXPlaceOrderResponse, OKXPlaceSpreadOrderRequest, OKXPosition, OKXPositionHistory,
+        OKXPositionTier, OKXPriceLimit, OKXRpiOrderBookSnapshot, OKXServerTime, OKXSpread,
+        OKXSpreadOrder, OKXSpreadTrade, OKXTransactionDetail,
     },
     query::{
         ActivateFeatureParams, GetAccountBillsParams, GetAlgoOrderParams,
         GetAlgoOrderParamsBuilder, GetAlgoOrdersParams, GetAlgoOrdersParamsBuilder,
-        GetCandlesticksParams, GetCandlesticksParamsBuilder, GetEventContractEventsParams,
-        GetEventContractMarketsParams, GetEventContractSeriesParams, GetFundingRateHistoryParams,
-        GetIndexTickerParams, GetIndexTickerParamsBuilder, GetInstrumentsParams,
-        GetInstrumentsParamsBuilder, GetMarkPriceParams, GetMarkPriceParamsBuilder,
-        GetOptionSummaryParams, GetOrderBookParams, GetOrderHistoryParams,
-        GetOrderHistoryParamsBuilder, GetOrderListParams, GetOrderListParamsBuilder,
-        GetOrderParams, GetOrderParamsBuilder, GetPositionTiersParams, GetPositionsHistoryParams,
-        GetPositionsParams, GetPositionsParamsBuilder, GetPriceLimitParams,
-        GetPriceLimitParamsBuilder, GetRpiOrderBookParams, GetSpreadOrderParams,
-        GetSpreadOrderParamsBuilder, GetSpreadOrdersParams, GetSpreadOrdersParamsBuilder,
-        GetSpreadTradesParams, GetSpreadTradesParamsBuilder, GetSpreadsParams, GetTradeFeeParams,
-        GetTradesParams, GetTradesParamsBuilder, GetTransactionDetailsParams,
-        GetTransactionDetailsParamsBuilder, SetPositionModeParams, SetPositionModeParamsBuilder,
+        GetCandlesticksParams, GetCandlesticksParamsBuilder, GetDeltaHedgeCurrenciesParams,
+        GetEventContractEventsParams, GetEventContractMarketsParams, GetEventContractSeriesParams,
+        GetFundingRateHistoryParams, GetIndexTickerParams, GetIndexTickerParamsBuilder,
+        GetInstrumentsParams, GetInstrumentsParamsBuilder, GetMarkPriceParams,
+        GetMarkPriceParamsBuilder, GetOptionSummaryParams, GetOrderBookParams,
+        GetOrderHistoryParams, GetOrderHistoryParamsBuilder, GetOrderListParams,
+        GetOrderListParamsBuilder, GetOrderParams, GetOrderParamsBuilder, GetPositionTiersParams,
+        GetPositionsHistoryParams, GetPositionsParams, GetPositionsParamsBuilder,
+        GetPriceLimitParams, GetPriceLimitParamsBuilder, GetRpiOrderBookParams,
+        GetSpreadOrderParams, GetSpreadOrderParamsBuilder, GetSpreadOrdersParams,
+        GetSpreadOrdersParamsBuilder, GetSpreadTradesParams, GetSpreadTradesParamsBuilder,
+        GetSpreadsParams, GetTradeFeeParams, GetTradesParams, GetTradesParamsBuilder,
+        GetTransactionDetailsParams, GetTransactionDetailsParamsBuilder, SetPositionModeParams,
+        SetPositionModeParamsBuilder,
     },
 };
 use crate::{
@@ -139,11 +141,11 @@ use crate::{
             is_okx_spread_symbol, is_order_status_report_more_advanced, okx_instrument_type,
             okx_instrument_type_from_symbol, parse_account_state_with_completeness,
             parse_base_quote_from_symbol, parse_candlestick, parse_fill_report, parse_funding_rate,
-            parse_index_price_update, parse_instrument_any, parse_mark_price_update,
-            parse_millisecond_timestamp, parse_order_status_report, parse_position_status_report,
-            parse_price, parse_quantity, parse_spot_position_quantity, parse_spread_fill_report,
-            parse_spread_instrument, parse_spread_order_status_report, parse_trade_tick,
-            prefer_rpi_response_fields,
+            parse_index_price_update, parse_instrument_any, parse_instrument_id,
+            parse_mark_price_update, parse_millisecond_timestamp, parse_order_status_report,
+            parse_position_status_report, parse_price, parse_quantity,
+            parse_spot_position_quantity, parse_spread_fill_report, parse_spread_instrument,
+            parse_spread_order_status_report, parse_trade_tick, prefer_rpi_response_fields,
         },
     },
     http::models::{OKXCandlestick, OKXTrade},
@@ -153,6 +155,7 @@ use crate::{
 const OKX_SUCCESS_CODE: &str = "0";
 const OKX_PARTIAL_SUCCESS_CODE: &str = "2";
 const RETRY_AFTER_HEADER: &str = "Retry-After";
+const OKX_DELTA_HEDGE_CURRENCIES_PATH: &str = "/api/v5/public/delta-hedge-currencies";
 
 #[derive(Debug, Error)]
 #[error("Failed to parse instrument {symbol}: {source}")]
@@ -168,6 +171,23 @@ impl OKXInstrumentDefinitionError {
             symbol: symbol.to_string(),
             source,
         }
+    }
+
+    fn unexpected_id(requested: InstrumentId, received: InstrumentId) -> Self {
+        Self::new(
+            requested.symbol.as_str(),
+            anyhow::anyhow!("expected instrument {requested}, received {received}"),
+        )
+    }
+}
+
+fn unmatched_instrument_error(requested: InstrumentId, received: Option<Ustr>) -> anyhow::Error {
+    match received {
+        Some(symbol) => {
+            OKXInstrumentDefinitionError::unexpected_id(requested, parse_instrument_id(symbol))
+                .into()
+        }
+        None => InstrumentLookupError::not_found(requested).into(),
     }
 }
 
@@ -489,16 +509,16 @@ mod tests {
     #[rstest]
     #[case("/api/v5/account/bills", 200)]
     #[case("/api/v5/account/bills-archive", 400)]
-    fn test_account_bills_quotas(#[case] endpoint: &str, #[case] interval_ms: u64) {
+    #[case::delta_hedge_currencies("/api/v5/public/delta-hedge-currencies", 100)]
+    fn test_request_quotas_without_bursts(#[case] endpoint: &str, #[case] interval_ms: u64) {
         let keys = OKXRawHttpClient::rate_limit_keys(&format!("{endpoint}?ccy=USDT"));
         assert_eq!(keys[0].as_str(), OKX_GLOBAL_RATE_KEY);
         assert_eq!(keys[1].as_str(), format!("okx:{endpoint}"));
         let quota = OKXRawHttpClient::rate_limiter_quotas()
             .into_iter()
             .find_map(|(key, quota)| (key == keys[1].as_str()).then_some(quota))
-            .expect("account bills quota");
+            .expect("endpoint quota");
 
-        // Pace requests without a burst to stay within each endpoint's five-request window
         assert_eq!(quota.burst_size().get(), 1);
         assert_eq!(
             quota.replenish_interval(),
@@ -709,6 +729,29 @@ mod tests {
 
         assert_eq!(coverage, expected);
         assert_eq!(trades.len(), 300);
+    }
+
+    #[rstest]
+    #[case("MARK")]
+    #[case("INDEX")]
+    #[tokio::test]
+    async fn test_request_bars_rejects_reference_candles(#[case] price_type: &str) {
+        let client =
+            OKXHttpClient::new(None, 60, 3, 1000, 10_000, OKXEnvironment::Live, None).unwrap();
+        let error = client
+            .request_bars(
+                BarType::from(format!("BTC-USD.OKX-1-MINUTE-{price_type}-EXTERNAL").as_str()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("OKX historical candles do not support {price_type} bars")
+        );
     }
 
     #[rstest]
@@ -1025,6 +1068,10 @@ impl OKXRawHttpClient {
             (
                 "okx:/api/v5/public/price-limit".to_string(),
                 Quota::per_second(NonZeroU32::new(10).expect("non-zero")).expect("valid constant"),
+            ),
+            (
+                format!("okx:{OKX_DELTA_HEDGE_CURRENCIES_PATH}"),
+                Quota::with_period(Duration::from_millis(100)).expect("valid constant"),
             ),
             (
                 "okx:/api/v5/sprd/spreads".to_string(),
@@ -1474,8 +1521,8 @@ impl OKXRawHttpClient {
         // already have filled and freed the client order ID. Retrying could then
         // place a second live order, so submits are sent once and an ambiguous
         // outcome is left for stream updates and reconciliation to resolve.
-        // Algo amendments also run once: a retry can reject after an earlier
-        // attempt applied and the order triggered, leaving the original outcome ambiguous.
+        // Amendments also run once: a retry can reject after an earlier
+        // attempt applied and the order filled or triggered.
         // Cancel retries can reject after the first attempt applied, obscuring its outcome.
         let is_order_mutation = method == Method::POST
             && matches!(
@@ -1483,6 +1530,8 @@ impl OKXRawHttpClient {
                 "/api/v5/trade/order"
                     | "/api/v5/trade/batch-orders"
                     | "/api/v5/trade/order-algo"
+                    | "/api/v5/trade/amend-order"
+                    | "/api/v5/trade/amend-batch-orders"
                     | "/api/v5/trade/amend-algos"
                     | "/api/v5/trade/cancel-algos"
                     | "/api/v5/trade/cancel-advance-algos"
@@ -2145,6 +2194,31 @@ impl OKXRawHttpClient {
         self.send_request(
             Method::GET,
             "/api/v5/market/history-candles",
+            Some(&params),
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Requests currencies that share an underlying asset.
+    ///
+    /// Omit the currency filter to retrieve the full mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the client fails to retrieve a valid mapping from OKX.
+    ///
+    /// # References
+    ///
+    /// <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-delta-hedge-currencies>
+    pub async fn get_delta_hedge_currencies(
+        &self,
+        params: GetDeltaHedgeCurrenciesParams,
+    ) -> Result<Vec<OKXDeltaHedgeCurrency>, OKXHttpError> {
+        self.send_request(
+            Method::GET,
+            OKX_DELTA_HEDGE_CURRENCIES_PATH,
             Some(&params),
             None,
             false,
@@ -3305,39 +3379,14 @@ impl OKXHttpClient {
     ) -> anyhow::Result<InstrumentAny> {
         let symbol = instrument_id.symbol.as_str();
         if self.is_spread(instrument_id) {
-            return self.request_spread_instrument(symbol).await;
+            return self.request_spread_instrument(instrument_id).await;
         }
 
         let instrument_type = okx_instrument_type_from_symbol(symbol);
         let ts_init = self.generate_ts_init();
 
-        let resp = if instrument_type == OKXInstrumentType::Events {
-            let series = self
-                .inner
-                .get_event_contract_series(GetEventContractSeriesParams::default())
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-
-            let mut matched = Vec::new();
-
-            for series in series {
-                let mut params = GetInstrumentsParamsBuilder::default();
-                params.inst_type(OKXInstrumentType::Events);
-                params.series_id(series.series_id);
-                params.inst_id(symbol);
-                let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
-
-                let mut page = self
-                    .inner
-                    .get_instruments(params)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                matched.append(&mut page);
-                if !matched.is_empty() {
-                    break;
-                }
-            }
-            matched
+        let raw_inst = if instrument_type == OKXInstrumentType::Events {
+            self.fetch_event_instrument(instrument_id).await?
         } else {
             let mut params = GetInstrumentsParamsBuilder::default();
             params.inst_type(instrument_type);
@@ -3348,16 +3397,19 @@ impl OKXHttpClient {
 
             let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
 
-            self.inner
+            let instruments = self
+                .inner
                 .get_instruments(params)
                 .await
-                .map_err(|e| anyhow::anyhow!(e))?
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let first_symbol = instruments.first().map(|inst| inst.inst_id);
+            instruments
+                .into_iter()
+                .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
+                .ok_or_else(|| unmatched_instrument_error(instrument_id, first_symbol))?
         };
 
-        let raw_inst = resp
-            .first()
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        self.cache_trade_quote_ccy_list_from_instrument(raw_inst);
+        self.cache_trade_quote_ccy_list_from_instrument(&raw_inst);
         if let Some(code) = raw_inst.inst_id_code {
             self.inst_id_codes.insert(raw_inst.inst_id, code);
         }
@@ -3371,7 +3423,7 @@ impl OKXHttpClient {
             .into());
         }
 
-        let Some(instrument) = parse_instrument_any(raw_inst, None, None, ts_init)
+        let Some(instrument) = parse_instrument_any(&raw_inst, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e))?
         else {
             return Err(OKXInstrumentDefinitionError::new(
@@ -3384,7 +3436,48 @@ impl OKXHttpClient {
         Ok(instrument)
     }
 
-    async fn request_spread_instrument(&self, symbol: &str) -> anyhow::Result<InstrumentAny> {
+    async fn fetch_event_instrument(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<OKXInstrument> {
+        let series = self
+            .inner
+            .get_event_contract_series(GetEventContractSeriesParams::default())
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let mut first_symbol = None;
+
+        for series in series {
+            let mut params = GetInstrumentsParamsBuilder::default();
+            params.inst_type(OKXInstrumentType::Events);
+            params.series_id(series.series_id);
+            params.inst_id(instrument_id.symbol.as_str());
+            let params = params.build().map_err(|e| anyhow::anyhow!(e))?;
+
+            let instruments = self
+                .inner
+                .get_instruments(params)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+
+            first_symbol = first_symbol.or_else(|| instruments.first().map(|inst| inst.inst_id));
+
+            if let Some(instrument) = instruments
+                .into_iter()
+                .find(|inst| parse_instrument_id(inst.inst_id) == instrument_id)
+            {
+                return Ok(instrument);
+            }
+        }
+
+        Err(unmatched_instrument_error(instrument_id, first_symbol))
+    }
+
+    async fn request_spread_instrument(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> anyhow::Result<InstrumentAny> {
+        let symbol = instrument_id.symbol.as_str();
         let ts_init = self.generate_ts_init();
 
         let resp = self
@@ -3396,9 +3489,19 @@ impl OKXHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let raw_spread = resp
+        let first = resp
             .first()
             .ok_or_else(|| anyhow::anyhow!("Spread instrument {symbol} not found"))?;
+
+        let raw_spread = resp
+            .iter()
+            .find(|spread| parse_instrument_id(spread.sprd_id) == instrument_id)
+            .ok_or_else(|| {
+                OKXInstrumentDefinitionError::unexpected_id(
+                    instrument_id,
+                    parse_instrument_id(first.sprd_id),
+                )
+            })?;
 
         parse_spread_instrument(raw_spread, None, None, ts_init)
             .map_err(|e| OKXInstrumentDefinitionError::new(symbol, e).into())
@@ -4207,20 +4310,6 @@ impl OKXHttpClient {
                 out.extend(page);
             }
 
-            // Deduplicate by (trade_id, ts_event) composite key
-            let mut dedup_keys = AHashSet::new();
-            let pre_dedup_len = out.len();
-            out.retain(|trade| {
-                dedup_keys.insert((trade.trade_id.to_string(), trade.ts_event.as_i64()))
-            });
-
-            if out.len() < pre_dedup_len {
-                log::debug!(
-                    "Removed {} duplicate trades during final dedup",
-                    pre_dedup_len - out.len()
-                );
-            }
-
             if let Some(lim) = limit
                 && lim > 0
                 && out.len() > lim as usize
@@ -4385,6 +4474,11 @@ impl OKXHttpClient {
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Only EXTERNAL aggregation is supported"
+        );
+        let price_type = bar_type.spec().price_type;
+        anyhow::ensure!(
+            !matches!(price_type, PriceType::Mark | PriceType::Index),
+            "OKX historical candles do not support {price_type} bars"
         );
 
         if let (Some(s), Some(e)) = (start, end) {
@@ -4596,7 +4690,6 @@ impl OKXHttpClient {
                     .map_err(anyhow::Error::new)?
             };
 
-            // --- Fallbacks on empty page ---
             if raw.is_empty() {
                 // LATEST: retry same cursor via history, then step back a page-interval before giving up
                 if matches!(mode, Mode::Latest)
@@ -4647,7 +4740,6 @@ impl OKXHttpClient {
                     break;
                 }
             }
-            // --- end fallbacks ---
 
             pages += 1;
 
@@ -7251,6 +7343,10 @@ impl OKXHttpClient {
     /// Spot `StopMarket` and `MarketIfTouched` buys use `conditional` orders with explicit
     /// base (`quote_quantity=false`) or quote (`true`) sizing. Spot trailing buys require
     /// quote sizing. Other algo orders require base size or derivative contracts.
+    /// Reduce-only stop and touched orders on swaps and futures use `conditional` orders when
+    /// `position_side` is `None` (net mode). Amend `conditional` stops with `new_sl_*` and
+    /// touched orders with `new_tp_*` in [`Self::amend_algo_order_with_domain_types`].
+    ///
     /// Cash-spot triggers support last price only; cross/isolated feeds depend on the account mode
     /// and algo type.
     /// Trailing orders reject mark/index feeds.
@@ -7296,6 +7392,7 @@ impl OKXHttpClient {
             callback_ratio,
             callback_spread,
             activation_price,
+            None,
         )?;
         self.place_algo_order(request).await
     }
@@ -7318,6 +7415,7 @@ impl OKXHttpClient {
         callback_ratio: Option<String>,
         callback_spread: Option<String>,
         activation_price: Option<Price>,
+        advance_ord_type: Option<OKXAdvanceOrderType>,
     ) -> Result<OKXPlaceAlgoOrderRequest, OKXHttpError> {
         if !matches!(order_side, OrderSide::Buy | OrderSide::Sell) {
             return Err(OKXHttpError::ValidationError(
@@ -7349,7 +7447,23 @@ impl OKXHttpClient {
             None
         };
 
-        let uses_conditional_leg = close_fraction.is_some() || tgt_ccy.is_some();
+        let sized_reduce_only = reduce_only == Some(true)
+            && position_side.is_none()
+            && advance_ord_type.is_none()
+            && matches!(
+                instrument_type,
+                OKXInstrumentType::Swap | OKXInstrumentType::Futures
+            )
+            && matches!(
+                order_type,
+                OrderType::StopMarket
+                    | OrderType::StopLimit
+                    | OrderType::MarketIfTouched
+                    | OrderType::LimitIfTouched
+            );
+        let uses_conditional_leg =
+            close_fraction.is_some() || tgt_ccy.is_some() || sized_reduce_only;
+
         let ord_type = if uses_conditional_leg {
             OKXAlgoOrderType::Conditional
         } else {
@@ -7390,7 +7504,7 @@ impl OKXHttpClient {
             callback_spread,
             active_px: activation_price.map(|p| p.to_string()),
             ccy,
-            advance_ord_type: None,
+            advance_ord_type,
             adv_chase_params: Vec::new(),
         };
 
@@ -7430,7 +7544,7 @@ impl OKXHttpClient {
 
         let order_px = request.order_px.take().ok_or_else(|| {
             OKXHttpError::ValidationError(format!(
-                "OKX {order_type:?} close_fraction orders require limit_price"
+                "OKX {order_type:?} conditional orders require limit_price"
             ))
         })?;
 
@@ -8315,7 +8429,7 @@ impl OKXHttpClient {
             .context("invalid report instrument symbol")?;
 
         let result = if is_spread {
-            self.request_spread_instrument(symbol.as_str())
+            self.request_spread_instrument(instrument_id)
                 .await
                 .map(|instrument| self.cache_latest_instrument(&instrument))
         } else {

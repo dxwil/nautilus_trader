@@ -219,6 +219,12 @@ order on the identified leg and prevents it from opening the opposite leg. See B
 [New Order API](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
 for the wire restrictions.
 
+On USD-M Futures in One-way Mode, the adapter sends `reduceOnly=true` when amending a reduce-only
+`LIMIT` order over REST or WebSocket. The flag leaves the order's reduce-only setting intact and
+skips the minimum-notional check when the original order is reduce-only. If the amendment sends
+`reduceOnly=true` for an original order with `reduceOnly=false`, Binance returns `-5047` and the adapter emits
+`OrderModifyRejected`. See the [USD-M Futures changelog](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/change-log#2026-09-15).
+
 #### Post-only restrictions
 
 Only *limit* order types support `post_only`.
@@ -272,6 +278,19 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
 | Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
 
+The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
+To change the trigger price, cancel the conditional order and wait for confirmation
+before submitting its replacement.
+
+Spot price and quantity changes cancel the active venue order before submitting a replacement.
+The replacement quantity is the requested total minus confirmed fills across all venue orders
+for the logical order, including fills during cancellation. A price-only change keeps the
+existing total quantity. After a confirmed cancel, the order closes as canceled if the remaining
+quantity is zero or the replacement is definitively rejected.
+
+Canceling or modifying a Spot OCO leg cancels the whole list. A modify submits any remaining
+quantity for the selected leg as a standalone order.
+
 ### Batch operations
 
 | Operation    | Spot | USDT Futures | Coin Futures | Notes                                   |
@@ -322,6 +341,10 @@ response. Retrying could create a duplicate order or apply a second amendment.
   `OrderModifyDenied`. A definitive venue rejection emits the matching rejection event.
 - An ambiguous transport result remains inflight and is resolved by the private stream or REST
   reconciliation. The adapter does not emit a false rejection while the venue outcome is unknown.
+- If the cancel result of a Spot modify is ambiguous, the adapter queries the original order.
+  A confirmed cancel closes the order without a replacement. If placement is ambiguous, the
+  adapter looks up the replacement by client order ID. The modification remains pending while
+  venue evidence is inconclusive.
 - A Futures algo cancel may fall back from the pre-trigger algo endpoint to the regular-order endpoint. This
   changes endpoint after the order triggers. It does not resend the same cancel to the same endpoint.
 - Strategy code must not resubmit a command while its result is ambiguous. Wait for reconciliation
@@ -438,6 +461,10 @@ formula does not account for contract size. Configure `default_taker_fee` on
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
 
+When a Spot order query reports more filled quantity than the local order has recorded, the
+adapter fetches the venue trades. The trade records supply the trade IDs and commissions used for
+order and position accounting. Reconciliation waits for trade records before booking missing fills.
+
 #### Startup recovery
 
 Mass status combines open orders with available closed-order history for orders created within the
@@ -447,7 +474,7 @@ orders appear in the queried history.
 
 For instruments without open orders or saved state, select them through `load_ids` with `load_all=False`,
 the provider's `symbols` filter, or `external_order_instrument_ids`. Broad `bases`, `quotes`, and
-`contract_types` filters do not initiate catalog-wide history scans.
+`contract_types` filters alone do not add instruments to the startup history requests.
 
 History requests run sequentially per instrument. Long lookbacks, many instruments, or heavy order activity
 can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded `reconciliation_lookback_mins`
@@ -714,8 +741,8 @@ historical unprefixed IDs. When an existing-order operation has a short-tag ID b
 ID, the adapter queries both its encoded form and the historical unprefixed form. If these identify
 separate orders, it rejects the operation as ambiguous.
 
-Modifications and cancellations use the recovered venue order ID. Spot cancel-replace retains the
-existing wire client order ID when replacing the same logical order, including orders submitted
+Modifications and cancellations use the recovered venue order ID. Spot replacements reuse the
+existing wire client order ID, including for orders submitted
 with a historical unprefixed ID. These lookups also apply when the mutation uses WebSocket transport.
 
 ### Decoding client order IDs
@@ -848,7 +875,9 @@ Synchronization starts at the first diff after a subscription or data WebSocket 
 1. The remaining diffs must continue from the snapshot. Otherwise another snapshot is requested.
 1. The snapshot is sent to the `DataEngine`, followed by the remaining buffered diffs. A buffered
    diff received before the snapshot takes the snapshot's `ts_init`, so replayed diffs never sort
-   before the snapshot.
+   before the snapshot. A Spot REST snapshot uses the first replayed diff's event time.
+   If no diff is replayed, the snapshot uses the latest buffered diff's event time when it
+   precedes local receipt time.
 1. Each later diff is validated against the previous one before it is sent.
 
 Each diff must continue from the snapshot or the previous diff:
@@ -1195,7 +1224,7 @@ disable polling entirely.
 On connect, the adapter caches statuses from exchange info without emitting events. On the first
 status subscription the data engine sends for an instrument, the client emits its cached status
 if available, even with polling disabled.
-Later polls and catalog refreshes emit status changes. If a tracked symbol disappears from exchange
+Later polls and instrument cache refreshes emit status changes. If a tracked symbol disappears from exchange
 info after delisting or contract expiry, the adapter emits `NotAvailableForTrading`.
 
 Status polling does not reload instrument definitions. The separate `update_instruments_interval_mins` task
@@ -1211,7 +1240,7 @@ In data and execution configs, replace `instrument_refresh_interval_secs` with
 `update_instruments_interval_mins`. Divide values that are multiples of 60 by 60. For other values,
 choose a whole-minute interval. Keep `0` to disable refresh.
 
-Catalog refreshes and status polls serialize their requests and snapshot updates so overlapping responses
+Instrument cache refreshes and status polls serialize their requests and snapshot updates so overlapping responses
 cannot overwrite newer statuses or duplicate `InstrumentStatus` events. Each task keeps its own polling interval.
 The adapter also orders subscription replay with these updates so a replay cannot publish an older cached status
 after a newer one.
@@ -1295,10 +1324,13 @@ per IP address.
 
 Binance's own per-IP weight allowance, which the endpoint costs below draw from:
 
-| Product     | Weight limit | Interval |
-| ----------- | ------------ | -------- |
-| Spot/Margin | 6,000        | 1 minute |
-| Futures     | 2,400        | 1 minute |
+| Product          | Weight limit | Interval |
+| ---------------- | ------------ | -------- |
+| Spot/Margin      | 6,000        | 1 minute |
+| Futures (shared) | 2,400        | 1 minute |
+| Portfolio Margin | 6,000        | 1 minute |
+
+USD-M and COIN-M share the Futures weight and order budgets.
 
 ### Endpoint weight costs
 
@@ -1336,30 +1368,42 @@ REST API:
 
 ### Adapter pacing
 
-The adapter runs token bucket limiters ahead of the venue's fixed-window accounting. Each supported
-HTTP endpoint consumes its published request weight before transmission. Retries and history pages
-acquire their full weight for every attempt. Placements and applicable modifications draw from
-the order-count buckets:
+The adapter applies continuous token bucket pacing and caps REST usage within each UTC minute.
+Each supported HTTP endpoint consumes its published request weight before transmission. Retries
+and history pages acquire their full weight for every attempt. Placements and applicable
+modifications draw from the order-count buckets below.
 
-| Product                    | Request weight | Order operations             |
-| -------------------------- | -------------- | ---------------------------- |
-| Spot                       | 1,200/minute   | 10/second, 100,000/day       |
-| Futures (USD-M and COIN-M) | 2,400/minute   | 300/10 seconds, 1,200/minute |
+| Product          | Request weight | Order operations                               |
+| ---------------- | -------------- | ---------------------------------------------- |
+| Spot             | 1,200/minute   | 10/second, 100,000-order burst at 1/day refill |
+| Futures (shared) | 2,400/minute   | 300/10 seconds, 1,200/minute                   |
+| Portfolio Margin | 6,000/minute   | 1,200/minute                                   |
 
-The order-count buckets cover submit, OCO submit, batch submit, algo submit, Spot cancel-replace, and
-USD-M modify and batch modify. Cancellations and COIN-M modifications use the request bucket alone.
+The adapter caps each minute quota in the table. The local Spot weight cap of 1,200 per minute is
+below Binance's allowance of 6,000. Binance tracks Spot unfilled orders over 10 seconds and one day.
+The fixed minute cap covers Spot request weight only.
+
+If a request exceeds the remaining budget, ordinary reads wait for the next UTC minute within
+their timeout, subject to pacing and cooldowns. REST mutations fail locally as `RateLimitBlocked`.
+Preparatory order-identity reads fail fast and do not retry.
+
+The order-count buckets cover submit (including Spot replacement placement), OCO submit, batch
+submit, algo submit, and USD-M modify and batch modify. Cancellations and COIN-M modifications
+use the request bucket alone.
 Non-order authenticated requests, such as leverage and margin-type changes and listen-key keepalives,
-also use the request bucket alone. Mutations are rejected as `NotSent` when an applicable bucket is empty.
+also use the request bucket alone. Portfolio Margin raw REST callers select whether to use order
+quota. An OCO placement uses two units when order counting applies.
 Futures data and execution clients share the request bucket for matching configurations.
 
 The `/fapi/v1/fundingRate` and `/fapi/v1/fundingInfo` endpoints share a USD-M bucket of 500 requests
 per 5 minutes. `/futures/data/openInterestHist` has its own USD-M bucket of 1,000 requests per 5 minutes.
 These endpoints consume no global IP request weight.
 
-Local buckets refill continuously and do not track the venue's exact fixed-window counters or
-traffic from other processes. Monitor `X-MBX-USED-WEIGHT-*` headers and coordinate shared IP usage
-externally; large history requests may still need manual pacing. Order book snapshot requests also
-wait on a separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
+The local counters use the host clock to identify the UTC minute. Keep the host clock synchronized
+and monitor the venue's `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` headers.
+
+Large history requests may still need manual pacing. Order book snapshot requests also wait on a
+separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
 
 ### Shared REST backoff
 
@@ -1368,22 +1412,26 @@ failed quota. Reads, including book recovery snapshots, wait before signing and 
 fail locally as `RateLimitBlocked` before transmission when an applicable cooldown or local quota blocks them.
 Later responses cannot shorten the cooldown. Requests already in flight can still complete.
 
-- IP cooldowns apply across clients in the same process with the same environment, endpoint scope, and
-  configured proxy. Spot and Futures remain separate; USD-M and COIN-M share one Futures scope.
-- An order-count 429 identified by error `-1015`, with a usable `Retry-After` header, blocks placements
-  and modifications that use order-count quota with the same API key, product family, environment, and
-  endpoint scope, including through different proxies. Market-data and cancellation requests continue,
-  subject to IP cooldowns and the request bucket.
+- IP cooldowns and minute weight counts apply across clients in the same process with the same
+  environment, endpoint scope, and configured proxy. Spot, Futures, and Portfolio Margin have
+  separate scopes. USD-M and COIN-M share one Futures scope.
+- Order-count cooldowns and minute order counts apply to placements and modifications that use
+  order quota with the same API key, product family, environment, and endpoint scope, including
+  through different proxies. A 429 with error `-1015` and a usable `Retry-After` header triggers an
+  order-count cooldown. Market-data and cancellation requests remain subject to IP cooldowns and
+  request-weight limits.
 
 Separate processes, different custom URLs, and different proxy settings need external coordination
 when they reach the same IP quota. Multiple API keys for one account also need external coordination.
-WebSocket requests do not use this REST cooldown.
+These cooldowns and counters cover adapter REST traffic. Coordinate WebSocket traffic that shares
+the venue quota.
 
 Submit, modify, and cancel commands blocked by a shared cooldown or local quota are classified as `NotSent`.
 The execution client emits the corresponding rejection event for single orders and tracked batch children.
+If the local REST cooldown or quota blocks Spot replacement placement after a confirmed cancel,
+the order closes as canceled.
 Cancel-all failures are logged without per-order rejection events. Check order status after a failed
 cancel-all. Blocked commands are not queued for later transmission or retried automatically.
-Preparatory order-identity reads also fail fast and do not retry.
 Strategy code decides whether to issue a new command when quota is available.
 
 A 418 without a parseable `Retry-After`, or a delay beyond the supported clock range on either status,
@@ -1400,10 +1448,13 @@ for repeat offenders).
 :::
 
 :::info
-For the latest rate limits, query `/api/v3/exchangeInfo` (Spot) or `/fapi/v1/exchangeInfo` (Futures), or see:
+Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/v1/exchangeInfo`
+(COIN-M) for the venue's reported limits. See the Binance API documentation for details.
 
-- [Spot API Limits](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/limits)
-- [Futures API Limits](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info)
+- [Spot API limits](https://developers.binance.com/en/docs/products/spot/rest-api#limits)
+- [USD-M Futures API limits](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info#limits)
+- [Shared USD-M and COIN-M rate limits](https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/Important-CM-UM-Integration-Notice#a3-um-and-cm-share-the-same-rate-limit-pools)
+- [Portfolio Margin API limits](https://developers.binance.com/en/docs/products/derivatives-trading-portfolio-margin/general-info#limits)
 
 :::
 
@@ -1605,10 +1656,8 @@ only supported key type in a future version. See [Key types](#key-types).
 :::
 
 :::warning
-The `BINANCE_ED25519_*` and `BINANCE_*_ED25519_*` environment variables have been removed for Spot. A client
-that finds one logs an error and treats the credential as missing. For Futures they are deprecated, still
-honored with a warning, and will be removed in a future version. Rename them to `BINANCE_API_KEY` /
-`BINANCE_API_SECRET` (Ed25519 keys are now auto-detected).
+If you use `BINANCE_ED25519_*` or `BINANCE_*_ED25519_*`, rename them to the variables listed for your
+environment. Binance clients detect Ed25519 keys from the secret value.
 :::
 
 When the trading node starts, you receive confirmation of whether your

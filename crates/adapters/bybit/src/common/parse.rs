@@ -209,8 +209,8 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggressorSide, AssetClass, BarAggregation, BookAction, ExerciseStyle,
-        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, RecordFlag,
-        SettlementType, TimeInForce, TriggerType,
+        LiquiditySide, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide, PriceType,
+        RecordFlag, SettlementType, TimeInForce, TriggerType,
     },
     events::account::state::AccountState,
     identifiers::{
@@ -249,6 +249,8 @@ use crate::{
     },
     websocket::parse::parse_millis_i64,
 };
+
+pub(crate) const INSTRUMENT_TAGS_KEY: &str = "tags";
 
 const BYBIT_HOUR_INTERVALS: &[u64] = &[1, 2, 4, 6, 12];
 
@@ -305,6 +307,24 @@ pub fn bybit_interval_to_bar_spec(interval: &str) -> Option<(usize, BarAggregati
         "M" => Some((1, BarAggregation::Month)),
         _ => None,
     }
+}
+
+pub(crate) fn ensure_supported_historical_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        !matches!(price_type, PriceType::Mark | PriceType::Index),
+        "Bybit historical candles do not support {price_type} bars"
+    );
+    Ok(())
+}
+
+pub(crate) fn ensure_supported_live_bar_price_type(bar_type: BarType) -> anyhow::Result<()> {
+    let price_type = bar_type.spec().price_type;
+    anyhow::ensure!(
+        price_type == PriceType::Last,
+        "Invalid bar type: Bybit bars only support LAST price type, received {price_type}"
+    );
+    Ok(())
 }
 
 /// Converts a Nautilus bar aggregation and step to a Bybit kline interval.
@@ -415,6 +435,7 @@ pub fn parse_spot_instrument(
     let mut info = build_instrument_info(
         definition.symbol_type,
         definition.xstock_multiplier.as_deref(),
+        None,
         None,
         None,
     )
@@ -546,6 +567,7 @@ pub fn parse_linear_instrument(
         None,
         definition.full_name.as_deref(),
         definition.market_region.as_deref(),
+        definition.tags.as_deref(),
     )
     .map(Params::new);
 
@@ -732,7 +754,14 @@ pub fn parse_inverse_instrument(
         "lotSizeFilter.minNotionalValue",
     )?;
 
-    let info = build_instrument_info(definition.symbol_type, None, None, None).map(Params::new);
+    let info = build_instrument_info(
+        definition.symbol_type,
+        None,
+        None,
+        None,
+        definition.tags.as_deref(),
+    )
+    .map(Params::new);
 
     match definition.contract_type {
         BybitContractType::InversePerpetual => {
@@ -804,33 +833,42 @@ fn build_instrument_info(
     xstock_multiplier: Option<&str>,
     full_name: Option<&str>,
     market_region: Option<&str>,
+    tags: Option<&[String]>,
 ) -> Option<IndexMap<String, serde_json::Value>> {
-    let symbol_type = symbol_type?;
-    let value = symbol_type.as_str()?;
-    let mut info = IndexMap::from([(
-        "symbol_type".to_string(),
-        serde_json::Value::String(value.to_string()),
-    )]);
-
-    if symbol_type == BybitSymbolType::Xstocks
-        && let Some(multiplier) = xstock_multiplier.filter(|value| !value.is_empty())
+    let mut info = IndexMap::new();
+    if let Some(symbol_type) = symbol_type
+        && let Some(value) = symbol_type.as_str()
     {
         info.insert(
-            "xstock_multiplier".to_string(),
-            serde_json::Value::String(multiplier.to_string()),
+            "symbol_type".to_string(),
+            serde_json::Value::String(value.to_string()),
         );
-    }
 
-    for (key, value) in [("full_name", full_name), ("market_region", market_region)] {
-        if let Some(value) = value {
+        if symbol_type == BybitSymbolType::Xstocks
+            && let Some(multiplier) = xstock_multiplier.filter(|value| !value.is_empty())
+        {
             info.insert(
-                key.to_string(),
-                serde_json::Value::String(value.to_string()),
+                "xstock_multiplier".to_string(),
+                serde_json::Value::String(multiplier.to_string()),
             );
+        }
+
+        for (key, value) in [("full_name", full_name), ("market_region", market_region)] {
+            if let Some(value) = value {
+                info.insert(
+                    key.to_string(),
+                    serde_json::Value::String(value.to_string()),
+                );
+            }
         }
     }
 
-    Some(info)
+    if let Some(tags) = tags {
+        let value = serde_json::json!(tags);
+        info.insert(INSTRUMENT_TAGS_KEY.to_string(), value);
+    }
+
+    (!info.is_empty()).then_some(info)
 }
 
 /// Parses a Bybit option contract definition into a Nautilus [`CryptoOption`].
@@ -1149,7 +1187,7 @@ pub fn resolve_position_idx(
 #[error(transparent)]
 pub(crate) struct BybitFillCommissionError(anyhow::Error);
 
-/// Parses a Bybit execution into a Nautilus FillReport.
+/// Parses a Bybit execution into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
@@ -1245,7 +1283,7 @@ pub(crate) fn parse_execution_commission(
         .with_context(|| format!("Failed to create commission from execFee='{exec_fee}'"))
 }
 
-/// Parses a Bybit position into a Nautilus PositionStatusReport.
+/// Parses a Bybit position into a Nautilus `PositionStatusReport`.
 ///
 /// # Errors
 ///
@@ -1343,46 +1381,68 @@ pub fn parse_account_state(
     }
 
     let mut margins = Vec::new();
+    let mut info = None;
 
-    for coin in &wallet_balance.coin {
-        // Position IM is reserved against open positions; order IM is reserved against
-        // pending orders. Sum both so an account that only has open orders still
-        // reports a non-zero initial margin.
-        let position_im_dec = match &coin.total_position_im {
-            Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalPositionIM")?,
-            _ => Decimal::ZERO,
-        };
+    if is_portfolio_margin(
+        wallet_balance
+            .coin
+            .iter()
+            .map(|coin| coin.total_position_mm.as_deref()),
+    ) {
+        let (margin, portfolio_info) = parse_portfolio_margin(
+            &wallet_balance.total_initial_margin,
+            &wallet_balance.total_maintenance_margin,
+            &wallet_balance.total_available_balance,
+            &wallet_balance.account_im_rate,
+            &wallet_balance.account_mm_rate,
+        )?;
+        margins.extend(margin);
+        info = portfolio_info;
+    } else {
+        for coin in &wallet_balance.coin {
+            // Position IM is reserved against open positions; order IM is reserved against
+            // pending orders. Sum both so an account that only has open orders still
+            // reports a non-zero initial margin.
+            let position_im_dec = match &coin.total_position_im {
+                Some(im) if !im.is_empty() => {
+                    decimal::parse(im).context("invalid totalPositionIM")?
+                }
+                _ => Decimal::ZERO,
+            };
 
-        let order_im_dec = match &coin.total_order_im {
-            Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalOrderIM")?,
-            _ => Decimal::ZERO,
-        };
+            let order_im_dec = match &coin.total_order_im {
+                Some(im) if !im.is_empty() => decimal::parse(im).context("invalid totalOrderIM")?,
+                _ => Decimal::ZERO,
+            };
 
-        let initial_margin_dec = position_im_dec
-            .checked_add(order_im_dec)
-            .context("initial margin overflowed")?;
+            let initial_margin_dec = position_im_dec
+                .checked_add(order_im_dec)
+                .context("initial margin overflowed")?;
 
-        let maintenance_margin_dec = match &coin.total_position_mm {
-            Some(mm) if !mm.is_empty() => decimal::parse(mm).context("invalid totalPositionMM")?,
-            _ => Decimal::ZERO,
-        };
+            let maintenance_margin_dec = match &coin.total_position_mm {
+                Some(mm) if !mm.is_empty() => {
+                    decimal::parse(mm).context("invalid totalPositionMM")?
+                }
+                _ => Decimal::ZERO,
+            };
 
-        anyhow::ensure!(
-            position_im_dec >= Decimal::ZERO
-                && order_im_dec >= Decimal::ZERO
-                && maintenance_margin_dec >= Decimal::ZERO,
-            "margin must be non-negative"
-        );
+            anyhow::ensure!(
+                position_im_dec >= Decimal::ZERO
+                    && order_im_dec >= Decimal::ZERO
+                    && maintenance_margin_dec >= Decimal::ZERO,
+                "margin must be non-negative"
+            );
 
-        if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
-            continue;
+            if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
+                continue;
+            }
+
+            let currency = get_currency(&coin.coin);
+            let initial_margin = Money::from_decimal(initial_margin_dec, currency)?;
+            let maintenance_margin = Money::from_decimal(maintenance_margin_dec, currency)?;
+
+            margins.push(MarginBalance::new(initial_margin, maintenance_margin, None));
         }
-
-        let currency = get_currency(&coin.coin);
-        let initial_margin = Money::from_decimal(initial_margin_dec, currency)?;
-        let maintenance_margin = Money::from_decimal(maintenance_margin_dec, currency)?;
-
-        margins.push(MarginBalance::new(initial_margin, maintenance_margin, None));
     }
 
     let account_type = AccountType::Margin;
@@ -1402,7 +1462,74 @@ pub fn parse_account_state(
         ts_event,
         ts_init,
         None,
-    ))
+    )
+    .with_info(info))
+}
+
+/// Returns whether Bybit reports the wallet coins under portfolio margin.
+///
+/// In portfolio margin mode Bybit returns `""` for every coin's `totalPositionMM` and reports
+/// margin only through the account-level USD totals.
+pub(crate) fn is_portfolio_margin<'a>(
+    coins_position_mm: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut coins_position_mm = coins_position_mm.into_iter().peekable();
+    coins_position_mm.peek().is_some() && coins_position_mm.all(|mm| mm == Some(""))
+}
+
+/// Parses Bybit's account-level portfolio margin values, which are in USD.
+///
+/// Returns the account-wide margin, or `None` when both requirements are zero, and the remaining
+/// account-level risk values for [`AccountState::info`].
+pub(crate) fn parse_portfolio_margin(
+    total_initial_margin: &str,
+    total_maintenance_margin: &str,
+    total_available_balance: &str,
+    account_im_rate: &str,
+    account_mm_rate: &str,
+) -> anyhow::Result<(Option<MarginBalance>, Option<Params>)> {
+    let parse_value = |raw: &str, field: &str| -> anyhow::Result<Decimal> {
+        decimal::parse(raw).with_context(|| format!("invalid {field}"))
+    };
+
+    let initial_margin_dec = parse_value(total_initial_margin, "totalInitialMargin")?;
+    let maintenance_margin_dec = parse_value(total_maintenance_margin, "totalMaintenanceMargin")?;
+
+    anyhow::ensure!(
+        initial_margin_dec >= Decimal::ZERO && maintenance_margin_dec >= Decimal::ZERO,
+        "margin must be non-negative"
+    );
+
+    let margin = if initial_margin_dec.is_zero() && maintenance_margin_dec.is_zero() {
+        None
+    } else {
+        Some(MarginBalance::new(
+            Money::from_decimal_native(initial_margin_dec, Currency::USD())?,
+            Money::from_decimal_native(maintenance_margin_dec, Currency::USD())?,
+            None,
+        ))
+    };
+
+    let mut info = IndexMap::new();
+
+    for (key, raw, field) in [
+        (
+            "total_available_balance",
+            total_available_balance,
+            "totalAvailableBalance",
+        ),
+        ("account_im_rate", account_im_rate, "accountIMRate"),
+        ("account_mm_rate", account_mm_rate, "accountMMRate"),
+    ] {
+        if !raw.is_empty() {
+            let value = parse_value(raw, field)?;
+            info.insert(key.to_string(), serde_json::Value::from(value.to_string()));
+        }
+    }
+
+    let info = (!info.is_empty()).then(|| Params::new(info));
+
+    Ok((margin, info))
 }
 
 pub(crate) fn parse_price_with_precision(
@@ -1494,7 +1621,7 @@ fn extract_strike_from_symbol(symbol: &str) -> anyhow::Result<Price> {
 /// Resolves a Nautilus [`OrderType`] from Bybit order classification fields.
 ///
 /// Bybit represents conditional orders using a combination of `orderType` (Market/Limit),
-/// `stopOrderType` (Stop, TakeProfit, StopLoss, etc.), `triggerDirection` (RisesTo/FallsTo),
+/// `stopOrderType` (Stop, `TakeProfit`, `StopLoss`, etc.), `triggerDirection` (RisesTo/FallsTo),
 /// and `side` (Buy/Sell). This function maps all combinations to the appropriate Nautilus
 /// conditional order types.
 ///
@@ -1560,7 +1687,7 @@ pub fn parse_bybit_order_type(
     }
 }
 
-/// Parses a Bybit order into a Nautilus OrderStatusReport.
+/// Parses a Bybit order into a Nautilus `OrderStatusReport`.
 ///
 /// Copies a venue `rejectReason` into `cancel_reason`, except `EC_NoError`. When the mapped
 /// status is `Rejected` and `rejectReason` is empty or `EC_NoError`, the reason is
@@ -2355,6 +2482,165 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_account_state_portfolio_margin() {
+        let json = load_test_json("http_get_wallet_balance_portfolio_margin.json");
+        let mut response: BybitWalletBalanceResponse = serde_json::from_str(&json).unwrap();
+        let wallet = &mut response.result.list[0];
+        wallet.account_im_rate = "0.0123".to_string();
+        wallet.account_mm_rate = "0.0045".to_string();
+        // Per-coin initial margin must not add entries beside the account totals
+        wallet.coin[0].total_position_im = Some("1.5".to_string());
+        wallet.coin[0].total_order_im = Some("0.25".to_string());
+        let account_id = AccountId::from("BYBIT-001");
+
+        let account = parse_account_state(wallet, account_id, TS).unwrap();
+
+        let balance = |total: &str, locked: &str, free: &str| {
+            AccountBalance::new(Money::from(total), Money::from(locked), Money::from(free))
+        };
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(4.37941891), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(3.64951576), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = Params::new(IndexMap::from([
+            (
+                "total_available_balance".to_string(),
+                json!("99830.32245542"),
+            ),
+            ("account_im_rate".to_string(), json!("0.0123")),
+            ("account_mm_rate".to_string(), json!("0.0045")),
+        ]));
+
+        assert_eq!(account.account_id, account_id);
+        assert_eq!(account.account_type, AccountType::Margin);
+        assert_eq!(
+            account.balances,
+            vec![
+                balance("50000 USDC", "0 USDC", "50000 USDC"),
+                balance("1 BTC", "0 BTC", "1 BTC"),
+                balance("1 ETH", "0 ETH", "1 ETH"),
+                balance("49908.37595981 USDT", "5.5 USDT", "49902.87595981 USDT"),
+            ]
+        );
+        assert_eq!(account.margins, vec![expected_margin]);
+        assert_eq!(account.info, Some(expected_info));
+        assert!(account.is_reported);
+        assert_eq!(account.base_currency, None);
+        assert_eq!(account.ts_event, TS);
+        assert_eq!(account.ts_init, TS);
+    }
+
+    #[rstest]
+    fn test_parse_account_state_regular_margin_ignores_account_totals() {
+        let json = load_test_json("http_get_wallet_balance.json");
+        let mut response: BybitWalletBalanceResponse = serde_json::from_str(&json).unwrap();
+        let wallet = &mut response.result.list[0];
+        wallet.total_initial_margin = "12.5".to_string();
+        wallet.total_maintenance_margin = "3.25".to_string();
+        wallet.total_available_balance = "990.5".to_string();
+        wallet.account_im_rate = "0.0125".to_string();
+        wallet.account_mm_rate = "0.0033".to_string();
+
+        let account = parse_account_state(wallet, AccountId::from("BYBIT-001"), TS).unwrap();
+
+        assert_eq!(account.margins, Vec::<MarginBalance>::new());
+        assert_eq!(account.info, None);
+    }
+
+    #[rstest]
+    #[case::empty(vec![], false)]
+    #[case::single(vec![Some("")], true)]
+    #[case::all(vec![Some(""), Some("")], true)]
+    #[case::zero(vec![Some("0")], false)]
+    #[case::absent(vec![None], false)]
+    #[case::mixed_zero(vec![Some(""), Some("0")], false)]
+    #[case::mixed_absent(vec![Some(""), None], false)]
+    fn test_is_portfolio_margin(
+        #[case] coins_position_mm: Vec<Option<&str>>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_portfolio_margin(coins_position_mm), expected);
+    }
+
+    #[rstest]
+    fn test_parse_portfolio_margin_maps_each_field() {
+        let (margin, info) =
+            parse_portfolio_margin("12.34567891", "5.4321", "990.5", "0.0125", "0.0033").unwrap();
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(12.34567891), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(5.4321), Currency::USD()).unwrap(),
+            None,
+        );
+
+        let expected_info = Params::new(IndexMap::from([
+            ("total_available_balance".to_string(), json!("990.5")),
+            ("account_im_rate".to_string(), json!("0.0125")),
+            ("account_mm_rate".to_string(), json!("0.0033")),
+        ]));
+
+        assert_eq!(margin, Some(expected_margin));
+        assert_eq!(info, Some(expected_info));
+    }
+
+    #[rstest]
+    fn test_parse_portfolio_margin_rounds_beyond_native_scale() {
+        let (margin, _) =
+            parse_portfolio_margin("1.0000000009999999999", "0.5", "", "", "").unwrap();
+
+        let expected_margin = MarginBalance::new(
+            Money::from_decimal_exact(dec!(1.000000001), Currency::USD()).unwrap(),
+            Money::from_decimal_exact(dec!(0.5), Currency::USD()).unwrap(),
+            None,
+        );
+
+        assert_eq!(margin, Some(expected_margin));
+    }
+
+    #[rstest]
+    #[case::zero("0", "0", "0")]
+    #[case::empty_rate("0", "0", "")]
+    fn test_parse_portfolio_margin_without_requirement(
+        #[case] margin: &str,
+        #[case] maintenance: &str,
+        #[case] rate: &str,
+    ) {
+        let (margin, info) = parse_portfolio_margin(margin, maintenance, "", rate, "").unwrap();
+
+        let expected_info = (!rate.is_empty()).then(|| {
+            Params::new(IndexMap::from([(
+                "account_im_rate".to_string(),
+                json!(rate),
+            )]))
+        });
+
+        assert_eq!(margin, None);
+        assert_eq!(info, expected_info);
+    }
+
+    #[rstest]
+    #[case::negative_initial("-1", "0", "0", "margin must be non-negative")]
+    #[case::negative_maintenance("0", "-1", "0", "margin must be non-negative")]
+    #[case::invalid_initial("NaN", "0", "0", "invalid totalInitialMargin")]
+    #[case::invalid_maintenance("0", "inf", "0", "invalid totalMaintenanceMargin")]
+    #[case::empty_initial("", "0", "0", "invalid totalInitialMargin")]
+    #[case::empty_maintenance("0", "", "0", "invalid totalMaintenanceMargin")]
+    #[case::invalid_rate("0", "0", "invalid", "invalid accountIMRate")]
+    fn test_parse_portfolio_margin_rejects_invalid(
+        #[case] initial: &str,
+        #[case] maintenance: &str,
+        #[case] rate: &str,
+        #[case] expected: &str,
+    ) {
+        let result = parse_portfolio_margin(initial, maintenance, "0", rate, "0");
+
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
     #[case(json!(u64::MAX), "18446744073709551615")]
     #[case(json!(i64::MIN), "-9223372036854775808")]
     #[case(json!(1.25), "1.25")]
@@ -2640,6 +2926,37 @@ mod tests {
     }
 
     #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some([].as_slice()))]
+    #[case::populated(Some(["ST", "linearTag", "ST", "LinearOther"].as_slice()))]
+    fn parse_linear_instrument_forwards_tags(#[case] tags: Option<&[&str]>) {
+        let json = load_test_json("http_get_instruments_linear.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(tags) = tags {
+            payload["result"]["list"][0]["tags"] = json!(tags);
+        }
+
+        let response: BybitInstrumentLinearResponse = serde_json::from_value(payload).unwrap();
+        let instrument = &response.result.list[0];
+        let parsed = parse_linear_instrument(instrument, TS, TS).unwrap();
+
+        let expected_tags = tags.map(|tags| {
+            tags.iter()
+                .map(|tag| (*tag).to_string())
+                .collect::<Vec<_>>()
+        });
+
+        let expected_value = tags.map(|tags| json!(tags));
+
+        assert_eq!(instrument.tags, expected_tags);
+        assert_eq!(
+            parsed.info().and_then(|info| info.get("tags")),
+            expected_value.as_ref(),
+        );
+        assert_eq!(parsed.info().map(|info| info.len()), tags.map(|_| 1));
+    }
+
+    #[rstest]
     #[case::perpetual(BybitContractType::LinearPerpetual)]
     #[case::future(BybitContractType::LinearFutures)]
     fn parse_linear_instrument_forwards_symbol_info(#[case] contract_type: BybitContractType) {
@@ -2662,7 +2979,8 @@ mod tests {
         assert_eq!(info.get_str("symbol_type"), Some("stock"));
         assert_eq!(info.get_str("full_name"), Some("Advanced Micro Devices"));
         assert_eq!(info.get_str("market_region"), Some("US"));
-        assert_eq!(info.len(), 3);
+        assert_eq!(info.get("tags"), Some(&json!([])));
+        assert_eq!(info.len(), 4);
     }
 
     #[rstest]
@@ -2753,6 +3071,37 @@ mod tests {
             }
             other => panic!("unexpected instrument variant: {other:?}"),
         }
+    }
+
+    #[rstest]
+    #[case::omitted(None)]
+    #[case::empty(Some([].as_slice()))]
+    #[case::populated(Some(["inverseTag", "ST", "InverseOther", "inverseTag"].as_slice()))]
+    fn parse_inverse_instrument_forwards_tags(#[case] tags: Option<&[&str]>) {
+        let json = load_test_json("http_get_instruments_inverse.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(tags) = tags {
+            payload["result"]["list"][0]["tags"] = json!(tags);
+        }
+
+        let response: BybitInstrumentInverseResponse = serde_json::from_value(payload).unwrap();
+        let instrument = &response.result.list[0];
+        let parsed = parse_inverse_instrument(instrument, TS, TS).unwrap();
+
+        let expected_tags = tags.map(|tags| {
+            tags.iter()
+                .map(|tag| (*tag).to_string())
+                .collect::<Vec<_>>()
+        });
+
+        let expected_value = tags.map(|tags| json!(tags));
+
+        assert_eq!(instrument.tags, expected_tags);
+        assert_eq!(
+            parsed.info().and_then(|info| info.get("tags")),
+            expected_value.as_ref(),
+        );
+        assert_eq!(parsed.info().map(|info| info.len()), tags.map(|_| 1));
     }
 
     #[rstest]
@@ -2933,6 +3282,100 @@ mod tests {
 
         assert_eq!(report.quantity, Quantity::from("9000000.000000001"));
         assert_eq!(report.quantity.precision, 9);
+    }
+
+    #[rstest]
+    #[case::linear(
+        "linear", "ETHUSDT-LINEAR.BYBIT", "0.01", dec!(1391.01),
+        1_796_466_965_187_000_000, ["0", "0"],
+    )]
+    #[case::option(
+        "option", "ETH-7DEC26-1200-P-USDT-OPTION.BYBIT", "0.1", dec!(10.1),
+        1_796_466_965_190_000_000, ["", ""],
+    )]
+    fn parse_portfolio_margin_position_from_rest_and_websocket(
+        #[case] product: &str,
+        #[case] expected_instrument: &str,
+        #[case] expected_quantity: &str,
+        #[case] expected_entry: Decimal,
+        #[case] expected_timestamp: u64,
+        #[case] expected_ws_margins: [&str; 2],
+    ) {
+        use crate::{
+            http::models::BybitPositionListResponse,
+            websocket::{
+                messages::BybitWsAccountPositionMsg, parse::parse_ws_position_status_report,
+            },
+        };
+
+        let http: BybitPositionListResponse = serde_json::from_str(&load_test_json(&format!(
+            "http_get_positions_portfolio_margin_{product}.json",
+        )))
+        .unwrap();
+        let ws: BybitWsAccountPositionMsg = serde_json::from_str(&load_test_json(&format!(
+            "ws_account_position_portfolio_margin_{product}.json",
+        )))
+        .unwrap();
+        let http_position = &http.result.list[0];
+        let ws_position = &ws.data[0];
+        let instrument = if ws_position.category == BybitProductType::Option {
+            let instruments: BybitInstrumentOptionResponse =
+                serde_json::from_str(&load_test_json("http_get_instruments_option.json")).unwrap();
+            let mut definition = instruments.result.list[0].clone();
+            definition.symbol = http_position.symbol;
+            definition.quote_coin = Ustr::from("USDT");
+            definition.settle_coin = Ustr::from("USDT");
+            definition.lot_size_filter.qty_step = "0.1".to_string();
+            definition.lot_size_filter.min_order_qty = "0.1".to_string();
+            parse_option_instrument(&definition, TS, TS).unwrap()
+        } else {
+            let instruments: BybitInstrumentLinearResponse =
+                serde_json::from_str(&load_test_json("http_get_instruments_linear.json")).unwrap();
+            let definition = instruments
+                .result
+                .list
+                .iter()
+                .find(|definition| definition.symbol == http_position.symbol)
+                .unwrap();
+            parse_linear_instrument(definition, TS, TS).unwrap()
+        };
+
+        let account_id = AccountId::from("BYBIT-001");
+
+        let http_report =
+            parse_position_status_report(http_position, account_id, &instrument, TS).unwrap();
+        let ws_report =
+            parse_ws_position_status_report(ws_position, account_id, &instrument, TS).unwrap();
+
+        assert_eq!(http_position.symbol, ws_position.symbol);
+        assert!(http_position.leverage.is_empty());
+        assert!(http_position.liq_price.is_empty());
+        assert!(http_position.position_im.is_empty());
+        assert!(http_position.position_mm.is_empty());
+        assert!(ws_position.leverage.is_empty());
+        assert!(ws_position.liq_price.is_empty());
+        assert_eq!(
+            [
+                ws_position.position_im.as_str(),
+                ws_position.position_mm.as_str()
+            ],
+            expected_ws_margins,
+        );
+
+        for report in [http_report, ws_report] {
+            assert_eq!(report.account_id, account_id);
+            assert_eq!(
+                report.instrument_id,
+                InstrumentId::from(expected_instrument)
+            );
+            assert_eq!(report.position_side, PositionSide::Long);
+            assert_eq!(report.quantity, Quantity::from(expected_quantity));
+            assert_eq!(report.avg_px_open, Some(expected_entry));
+            assert_eq!(report.liquidation_price, None);
+            assert_eq!(report.venue_position_id, None);
+            assert_eq!(report.ts_last, UnixNanos::new(expected_timestamp));
+            assert_eq!(report.ts_init, TS);
+        }
     }
 
     #[rstest]

@@ -583,7 +583,7 @@ The HTTP URL policy controls the URL context added by `HttpClient`. Diagnostic m
 lower layers are unchanged. For example, TLS certificate verification can include the hostname
 in its errors and dependency logs, even when `redact_url(true)` is set.
 
-:::warning Disable redirects for authenticated requests
+:::warning[Disable redirects for authenticated requests]
 
 Clients that send credentials or signed payloads must set `HttpRedirectPolicy::Reject`. Use an
 equivalent no-redirect policy with other HTTP transports so redirects cannot forward credentials
@@ -791,30 +791,61 @@ Treat each lifecycle method as a contract:
 | ------------ | ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
 | `start`      | Install local event plumbing and start client-owned background work.                                         | Local event paths exist before any task can publish.                               |
 | `connect`    | Establish transports, authenticate, load required definitions or account state, and start stream processing. | Public commands can use the transport, and required bootstrap state is observable. |
-| `disconnect` | Stop new network work and close transports.                                                                  | The client no longer sends or receives venue traffic.                              |
+| `disconnect` | Stop network work, close owned transports, release shared handles, and finish session tasks.                 | The client has ended its session and released its resources.                       |
 | `stop`       | End client-owned work using an idempotent path.                                                              | Repeated teardown is safe.                                                         |
 | `reset`      | Clear reconnectable caches, counters, cancellation state, and stale in-flight state.                         | A later start or connection does not inherit invalid session state.                |
 | `dispose`    | Release background tasks, threads, and external handles.                                                     | No client-owned resource remains active.                                           |
 
-Do not report connected until public commands can use the transport and required engine-side state
-is observable. Reconciliation and strategy startup treat **connected as a readiness signal**:
+#### Session ownership and readiness
+
+Name the client-owned session flag `session_established`. Execution clients that use
+`ExecutionClientCore` read it with `session_established()` and update it with
+`set_session_established()` and `clear_session_established()`. The flag records successful session
+startup and stays set while the client retains the session, including during a transient reconnect.
+Name a flag that tracks current stream activity after the stream, such as `stream_active`.
+
+Reconciliation and strategy startup use `DataClient::is_connected()` and
+`ExecutionClient::is_connected()` as readiness signals. Live clients may report `true` only after
+establishing a session and must report `false` after a successful `disconnect()`.
+
+Adapters should base readiness on the transports the configured client needs. A transport-aware
+check reports `false` while a required transport is down, reconnecting, or awaiting authentication.
+A required transport pool must be nonempty, and every required member must be active.
+
+Before `connect()` returns successfully, make the required bootstrap state observable:
 
 - An execution client that emits initial account state asynchronously waits until the engine cache
-  contains the account before calling `set_connected`.
+  contains the account.
 - Apply the same readiness rule to required instrument or stream bootstrap state.
 - When transport connection completes before the socket becomes active, use a bounded
   `wait_until_active` step before subscribing or reporting readiness.
 
-If a background task clears a readiness flag when it stops, order startup so a later write cannot
-restore that flag for a stopped session. A startup acknowledgment describes the session at the time
-it was sent. Before returning success, check that the same session still owns live resources and
-that its transport and required bootstrap state are ready.
+If a background task clears `session_established` or a stream activity flag on exit, order startup
+so a later write cannot restore the flag for a stopped session. A startup acknowledgment describes
+the session at the time it was sent. Before returning success, check that the same session still
+owns live resources and that its transport and required bootstrap state are ready.
 
-Apply the same readiness checks to repeated `connect()` calls. If the current session is recovering,
-wait for it within the connection deadline or return an error.
+Guard repeated `connect()` calls with session ownership and task-group state where applicable.
+Reuse an established session. If it is recovering, wait for readiness within the connection deadline
+or return an error. A client can report `false` from `is_connected()` while it still owns resources.
+Await a successful `disconnect()` to confirm teardown. Shared connections can stay open for other
+clients. Return an error if teardown fails.
 
 If connection fails after some resources start, clean up those resources. Leave the state consistent for retry
 or disposal.
+
+Check repeated `connect()`, transient reconnect, and completed teardown when updating an adapter's
+readiness checks.
+
+#### Current adapter behavior
+
+Many adapters still report session ownership through `is_connected()`. Binance Spot execution can
+return `true` while its private stream resubscribes and order submissions fail. The Python client
+bridge reports completion of the connection hook. Databento reports the client session state.
+For Databento to report per-feed readiness, it needs to track the required datasets.
+
+During recovery, Bybit data can return successfully from a repeated `connect()` while
+`is_connected()` still reports `false` for the reused session.
 
 #### Execution event sender setup
 
@@ -925,6 +956,18 @@ definitions in the producing client's parser caches before emitting
 `DataEvent::Data(Data::Instrument(_))`. For a parser in another task, use a shared cache snapshot or
 confirm that it applied the update.
 
+**Periodic refresh.** Skip unchanged definitions only if every cache can still reject stale
+updates and subscribers can recover missed changes. Keep refresh timestamps needed to reject stale replies.
+`InstrumentAny::same_definition` ignores `ts_event` and `ts_init`. Equality compares IDs only.
+
+**Large instrument caches.**
+
+- Merge each batch with one `AtomicMap::rcu` call per cache to avoid a map copy per insert.
+  Reset collected results if a concurrent write triggers a retry. Publish after `rcu` returns.
+- Use `store` for a full replacement when one writer owns the cache.
+- For large, read-heavy caches that need individual updates, use `Arc<InstrumentAny>` if
+  definitions are costly to clone. Map copies share the definitions. Borrow with `load().get()`.
+
 **Apply in execution.** Execution clients with local instrument state own their subscriptions to
 accepted definitions on the message bus. Use `get_instruments_pattern(venue)` for a single venue.
 Multi-venue clients filter updates using their configured routes. Capture the adapter caches or
@@ -948,6 +991,8 @@ Cover these cases in regression tests.
 
 - **Live changes.** Test a new listing and a precision change without restarting. Verify that
   parsers use each definition and execution receives it.
+- **Filtered refresh.** Verify that caches reject stale replies and restarted execution clients
+  recover missed changes.
 - **Late REST result.** Queue a newer stream update before the REST result and verify that every cache
   keeps the newer definition.
 - **Reset during a fetch.** Verify that the result leaves the caches and event stream untouched.
@@ -1064,9 +1109,10 @@ snapshot parsing. The shared types describe the result of validation and monitor
   reconnects. Advancing empty snapshots count as updates. Replacement uses an unsubscribe/subscribe pair on
   the existing socket. See [Derive order book recovery](../integrations/derive.md#order-book-recovery) for
   timer defaults and the notification correlation limit.
-- **Deribit**: sequences non-grouped channels by `change_id`/`prev_change_id` per instrument and
-  tracks grouped channels as snapshot-only books by exact channel. Replacement uses an
-  unsubscribe/subscribe pair on the existing socket. See
+- **Deribit**: tracks recovery by exact channel. Non-grouped channels sequence by
+  `change_id`/`prev_change_id` and allow one interval per instrument per connection. Grouped
+  channels stream standalone snapshots. Replacement uses an unsubscribe/subscribe pair on the
+  existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
 - **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches
@@ -1252,6 +1298,13 @@ If a periodic check request fails, the engine marks that client failed for the c
 absence for the orders and positions that the client covers. Returning an error is therefore safer than
 returning an empty set.
 
+The default `generate_position_status_reports` returns `Ok(Vec::new())`, and
+`provides_bulk_position_coverage` defaults to `true`. Return `false` for instruments whose positions
+the adapter does not report or whose bulk endpoint can omit open positions. When every responsible
+client reports successfully and declares coverage for the instrument, the runtime check can treat an
+omitted position as flat for that account.
+See [Missing position reports](../concepts/execution/reconciliation_runtime.md#missing-position-reports).
+
 #### Single-order probes
 
 `generate_order_status_report` resolves a single order. After the missing-order retry budget, the engine
@@ -1264,10 +1317,12 @@ Distinguish absence from failure in that probe:
 
 - `Ok(Some(report))` provides status and filled quantity to reconcile, in either mode. Companion fill reports
   supply the executions. The engine also applies reports the adapter infers from absence.
-- `Ok(None)` states that the venue answered and has no such order. Only full-history checks use that answer
-  to resolve an accepted, submitted, or partially filled order to a terminal state. Pending cancel and update
-  states stay unresolved. Open-only checks keep the order open.
-- An error states that the lookup did not answer, so the engine defers resolution to a later check.
+- Return `Ok(None)` only when the lookup succeeds and finds no matching order. Open-only checks keep
+  the order open. In full-history mode, a negative lookup from every responsible client can close an
+  eligible order locally. The venue outcome remains unknown. Retained submissions and pending cancels
+  or updates stay unresolved. See [Order status outcomes](../concepts/execution/reconciliation_runtime.md#order-status-outcomes).
+- Return an error when the lookup fails or its response cannot establish whether a matching order was
+  found. Incomplete coverage defers missing-order resolution to a later check.
 
 A failed lookup returned as `Ok(None)` can reject or cancel an order that is live at the venue in full-history
 mode. The trait default returns `Ok(None)` after logging that the handler is not implemented. Implement this
@@ -1471,9 +1526,10 @@ instrument would withhold every other record it returned, so record incompletene
 - Emit an explicit flat report only when coverage proves the venue has no position. Do not omit the
   row and expect the engine to infer flat.
 
-`reconciliation_instrument_ids` filters reports after the execution engine receives them, so it
-cannot prevent a resolution failure inside an adapter. Keep the adapter's scope in its instrument
-provider configuration.
+The execution manager filters reports by `reconciliation_instrument_ids` after receiving them.
+At startup, the node also passes the list to `ExecutionClient::generate_startup_mass_status`.
+Adapters can apply the scope during report collection. An empty list includes all instruments.
+Use the instrument provider configuration to control which instruments the adapter loads.
 
 #### Load account instruments during connect
 
@@ -1696,6 +1752,12 @@ configured with `ResolveLocally` before creating clients.
 
 In the integration guide, explain why local closure is unsafe and how later venue evidence can resolve
 the order. See [Lighter outcome recovery](../integrations/lighter.md#outcome-recovery).
+
+During shutdown, the node records retained submissions that still lack a native outcome or venue
+confirmation before disconnecting clients. When investigating a close, use the original client order ID
+to distinguish rejection before transmission, missing or queued venue evidence, and failure to apply evidence
+that was eligible when the node recorded the result. See
+[Submission recovery at shutdown](../concepts/live.md#submission-recovery-at-shutdown) for the ordering rules.
 
 ### Naming the evidence classes
 
@@ -1987,18 +2049,18 @@ The status column uses these definitions:
   is not retried.
 - **Unsafe**: An order command or another state change can be applied twice.
 
-| Adapter      | Retry gate                                      | Order commands                                                                                                        | Status         | Notes                                                                                                                          |
-| ------------ | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Architect AX | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                            | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
-| Binance      | Method allowlist: `GET`.                        | Sent once.                                                                                                            | Over-restricts |                                                                                                                                |
-| Betfair      | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                               | Conforms       |                                                                                                                                |
-| Bybit        | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                            | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
-| Coinbase     | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                            | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
-| Derive       | Reads retry. Writes are sent once.              | Sent once.                                                                                                            | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
-| Hyperliquid  | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                            | Conforms       |                                                                                                                                |
-| Kraken spot  | Reads retry. Writes are sent once.              | Sent once.                                                                                                            | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
-| Lighter      | Order and referral writes are sent once.        | Sent once.                                                                                                            | Conforms       |                                                                                                                                |
-| OKX          | Path exemptions. Other `POST` requests retry.   | Submits, algo amend/cancel, and spread cancels send once. Regular execution submit, modify, and cancel use WebSocket. | Unsafe         | Regular HTTP amend and cancel paths still retry.                                                                               |
+| Adapter      | Retry gate                                      | Order commands                                                                                                   | Status         | Notes                                                                                                                          |
+| ------------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Architect AX | Method allowlist: `GET`, `HEAD`, and `OPTIONS`. | Sent once.                                                                                                       | Over-restricts | `POST /authenticate` is not retried.                                                                                           |
+| Binance      | Method allowlist: `GET`.                        | Sent once.                                                                                                       | Over-restricts |                                                                                                                                |
+| Betfair      | An ambiguous order retry reuses `customerRef`.  | Retried inside a 45-second budget and a 60-second `customerRef` window.                                          | Conforms       |                                                                                                                                |
+| Bybit        | Method allowlist: `GET` and `HEAD`.             | Sent once.                                                                                                       | Over-restricts | Withdraw `requestId` is not a retry key.                                                                                       |
+| Coinbase     | Method allowlist: `GET` and `DELETE`.           | Sent once.                                                                                                       | Over-restricts | A read-only preview `POST` is not retried.                                                                                     |
+| Derive       | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Place, cancel, and replace use `send_private_write`. Cancel-all and cancel-by-label use `send_private_once`.                   |
+| Hyperliquid  | `/info` retries. `/exchange` does not.          | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| Kraken spot  | Reads retry. Writes are sent once.              | Sent once.                                                                                                       | Conforms       | Batch submit and cancel send one request directly. Other writes use `send_request_once`. Reads also retry a non-auth HTTP 4xx. |
+| Lighter      | Order and referral writes are sent once.        | Sent once.                                                                                                       | Conforms       |                                                                                                                                |
+| OKX          | Path exemptions. Other `POST` requests retry.   | Submits, amendments, algo cancels, and spread cancels send once. Regular execution order commands use WebSocket. | Unsafe         | Regular HTTP cancels still retry via `cancel-batch-orders`.                                                                    |
 
 ### Rate limiting
 

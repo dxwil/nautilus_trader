@@ -67,7 +67,9 @@ use ustr::Ustr;
 use super::{apply_instrument_definitions, instrument_refresh_interval};
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
-    common::{consts::KRAKEN_VENUE, lookup_instrument_in_snapshot},
+    common::{
+        consts::KRAKEN_VENUE, lookup_instrument_in_snapshot, parse::ensure_supported_bar_price_type,
+    },
     config::KrakenDataClientConfig,
     http::{KrakenSpotHttpClient, spot::client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND},
     websocket::{
@@ -100,7 +102,7 @@ pub struct KrakenSpotDataClient {
     socket_factory: SocketControlFactory,
     l3_handler_task: Option<TaskRef>,
     l3_admissions: L3Admissions,
-    is_connected: AtomicBool,
+    session_established: AtomicBool,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
@@ -169,7 +171,7 @@ impl KrakenSpotDataClient {
             socket_factory,
             l3_handler_task: None,
             l3_admissions: L3Admissions::default(),
-            is_connected: AtomicBool::new(false),
+            session_established: AtomicBool::new(false),
             cancellation_token,
             session_tasks,
             command_tasks,
@@ -327,7 +329,7 @@ impl KrakenSpotDataClient {
             self.l3_handler_task = None;
         }
         let tasks_result = self.finish_tasks().await;
-        self.is_connected.store(false, Ordering::Release);
+        self.session_established.store(false, Ordering::Release);
         tasks_result?;
         ws_result?;
         Ok(ws_l3_result?)
@@ -828,7 +830,7 @@ impl KrakenSpotDataClient {
                     }
                 }
             }
-            KrakenSpotWsMessage::Execution(_) => {}
+            KrakenSpotWsMessage::Execution { .. } => {}
             KrakenSpotWsMessage::OrderResponse(_) => {}
             KrakenSpotWsMessage::L3Snapshot(_) => {}
             KrakenSpotWsMessage::L3Update(_) => {}
@@ -962,7 +964,7 @@ impl DataClient for KrakenSpotDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -972,7 +974,7 @@ impl DataClient for KrakenSpotDataClient {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.ws.begin_shutdown();
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         self.instruments.store(ahash::AHashMap::new());
         Ok(())
@@ -984,7 +986,7 @@ impl DataClient for KrakenSpotDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::SeqCst)
+        self.session_established.load(Ordering::SeqCst)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -1041,14 +1043,14 @@ impl DataClient for KrakenSpotDataClient {
             );
         }
 
-        self.is_connected.store(true, Ordering::Release);
+        self.session_established.store(true, Ordering::Release);
         log::info!("Connected: client_id={}, product_type=Spot", self.client_id);
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.teardown_partial_connect().await?;
-        self.is_connected.store(false, Ordering::Relaxed);
+        self.session_established.store(false, Ordering::Relaxed);
 
         log::info!("Disconnected: client_id={}", self.client_id);
         Ok(())
@@ -1153,6 +1155,8 @@ impl DataClient for KrakenSpotDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_bar_price_type(bar_type)?;
+
             if bar_type.aggregation_source() != AggregationSource::External {
                 log::warn!("Cannot subscribe to {bar_type} bars: only EXTERNAL bars supported");
                 return Ok(());
@@ -1483,6 +1487,7 @@ impl DataClient for KrakenSpotDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_bar_price_type(bar_type)?;
 
         let http = self.http.clone();
         let sender = self.data_sender.clone();

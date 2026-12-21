@@ -106,7 +106,6 @@ async fn start_mock_server() -> (SocketAddr, Arc<MockServerState>) {
         axum::serve(listener, app).await.unwrap();
     });
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, state)
 }
 
@@ -178,7 +177,7 @@ fn build_order_request_state(
 
 /// Regression: build the dispatcher before `connect()`, like
 /// `KrakenSpotExecutionClient::new` does, and verify the swapped-in live
-/// cmd_tx is observed at send time.
+/// `cmd_tx` is observed at send time.
 #[rstest]
 #[tokio::test]
 async fn test_submit_order_via_ws_sends_add_order_message() {

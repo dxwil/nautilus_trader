@@ -428,7 +428,7 @@ pub struct BybitWsBatchCancelOrderArgs {
     pub request: Vec<BybitWsBatchCancelItem>,
 }
 
-/// Item in a batch place request (same as BybitWsPlaceOrderParams but without category).
+/// Item in a batch place request (same as `BybitWsPlaceOrderParams` but without category).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BybitWsBatchPlaceItem {
@@ -561,7 +561,7 @@ pub struct BybitWsOrderResponse {
 impl BybitWsOrderResponse {
     /// Extracts individual order errors from retExtInfo for batch operations.
     ///
-    /// For batch operations, even when ret_code is 0, individual orders may fail.
+    /// For batch operations, even when `ret_code` is 0, individual orders may fail.
     /// These failures are reported in retExtInfo.list as an array of {code, msg} objects.
     #[must_use]
     pub fn extract_batch_errors(&self) -> Vec<BybitBatchOrderError> {
@@ -1032,6 +1032,8 @@ pub struct BybitWsAccountWalletCoin {
     pub total_position_mm: Option<String>,
     pub equity: String,
     #[serde(default, deserialize_with = "deserialize_optional_decimal_or_zero")]
+    pub locked: Decimal,
+    #[serde(default, deserialize_with = "deserialize_optional_decimal_or_zero")]
     pub spot_borrow: Decimal,
 }
 
@@ -1120,6 +1122,8 @@ pub struct BybitWsAccountPosition {
     pub leverage_sys_updated_time: String,
     #[serde(default)]
     pub open_time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_delta_ratio: Option<String>,
 }
 
 const fn default_ws_position_seq() -> i64 {
@@ -1605,10 +1609,28 @@ mod tests {
         let msg: BybitWsAccountPositionMsg = serde_json::from_str(json)
             .expect("Failed to parse WS account position with missing conditional fields");
         let position = &msg.data[0];
+        let serialized = serde_json::to_value(position).unwrap();
 
         assert!(!position.is_reduce_only);
         assert_eq!(position.seq, -1);
         assert_eq!(position.mmr_sys_updated_time, "");
         assert_eq!(position.leverage_sys_updated_time, "");
+        assert_eq!(position.net_delta_ratio, None);
+        assert_eq!(serialized.get("netDeltaRatio"), None);
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::populated("0.01234567890123456789")]
+    fn deserialize_position_net_delta_ratio(#[case] expected: &str) {
+        let mut json: serde_json::Value = serde_json::from_str(&load_test_json(
+            "ws_account_position_portfolio_margin_linear.json",
+        ))
+        .unwrap();
+        json["data"][0]["netDeltaRatio"] = serde_json::json!(expected);
+
+        let message: BybitWsAccountPositionMsg = serde_json::from_value(json).unwrap();
+
+        assert_eq!(message.data[0].net_delta_ratio.as_deref(), Some(expected));
     }
 }

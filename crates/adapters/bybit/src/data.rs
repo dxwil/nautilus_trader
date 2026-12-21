@@ -84,7 +84,10 @@ use crate::{
         credential::credential_env_vars,
         enums::BybitProductType,
         instruments::economics_differ,
-        parse::{extract_raw_symbol, make_bybit_symbol},
+        parse::{
+            INSTRUMENT_TAGS_KEY, ensure_supported_historical_bar_price_type,
+            ensure_supported_live_bar_price_type, extract_raw_symbol, make_bybit_symbol,
+        },
         status::{diff_and_emit_statuses, emit_status},
     },
     config::{BybitDataClientConfig, diagnostic_credential},
@@ -258,20 +261,16 @@ impl BybitDataClient {
     fn get_ws_client_for_product(
         &self,
         product_type: BybitProductType,
-    ) -> Option<&BybitWebSocketClient> {
+    ) -> anyhow::Result<&BybitWebSocketClient> {
         self.ws_clients
             .iter()
             .find(|ws| ws.product_type() == Some(product_type))
+            .with_context(|| format!("No Bybit WebSocket client configured for {product_type:?}"))
     }
 
-    fn get_product_type_for_instrument(
-        &self,
-        instrument_id: InstrumentId,
-    ) -> Option<BybitProductType> {
-        let guard = self.instruments.load();
-        guard
-            .get(&instrument_id)
-            .and_then(|_| BybitProductType::from_suffix(instrument_id.symbol.as_str()))
+    fn get_product_type_for_instrument(instrument_id: InstrumentId) -> BybitProductType {
+        BybitProductType::from_suffix(instrument_id.symbol.as_str())
+            .unwrap_or(BybitProductType::Linear)
     }
 
     fn spawn_command<F>(&self, future: F)
@@ -547,7 +546,7 @@ fn remove_owned_liquidation_sub(
     removed
 }
 
-/// Cached funding state per symbol: (funding_rate, next_funding_time, funding_interval_hour).
+/// Cached funding state per symbol: (`funding_rate`, `next_funding_time`, `funding_interval_hour`).
 type FundingCacheEntry = (Option<String>, Option<String>, Option<String>);
 
 #[expect(clippy::too_many_arguments)]
@@ -950,7 +949,15 @@ fn apply_instrument_definitions(
         }
 
         if publish_unchanged
-            || previous.is_none_or(|previous| economics_differ(previous, instrument))
+            || previous.is_none_or(|previous| {
+                economics_differ(previous, instrument)
+                    || previous
+                        .info()
+                        .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+                        != instrument
+                            .info()
+                            .and_then(|info| info.get(INSTRUMENT_TAGS_KEY))
+            })
         {
             changed.push(instrument);
         }
@@ -1322,10 +1329,7 @@ impl DataClient for BybitDataClient {
         let instrument_id = liquidation_instrument_id(&cmd.data_type, self.venue())?;
         let product_type = liquidation_product_type(instrument_id)?;
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if let Some(subscribed) = self.liquidation_subs.get_cloned(&instrument_id) {
             anyhow::ensure!(
@@ -1370,10 +1374,7 @@ impl DataClient for BybitDataClient {
                 anyhow::bail!("Bybit only supports L2_MBP order book deltas");
             }
 
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             let default_depth = if product_type == BybitProductType::Option {
                 BYBIT_OPTION_DEFAULT_ORDERBOOK_DEPTH
             } else {
@@ -1384,10 +1385,7 @@ impl DataClient for BybitDataClient {
 
             validate_orderbook_depth(depth, product_type)?;
 
-            let ws_client = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
+            let ws_client = self.get_ws_client_for_product(product_type)?.clone();
 
             if let Some(subscribed_depth) = self.book_depths.load().get(&instrument_id) {
                 anyhow::ensure!(
@@ -1427,17 +1425,10 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.trade_subs.insert(instrument_id);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.subscribe_trades(instrument_id)
@@ -1453,10 +1444,7 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot || product_type == BybitProductType::Option {
                 anyhow::bail!("Funding rates not available for {product_type:?} instruments");
             }
@@ -1471,6 +1459,7 @@ impl DataClient for BybitDataClient {
                 anyhow::bail!("Funding rates only available for perpetuals, not {instrument_id}");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1479,11 +1468,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1500,14 +1485,12 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_mark_prices(&mut self, cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot {
                 anyhow::bail!("Mark prices not available for Spot instruments");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1516,11 +1499,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1537,14 +1516,12 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Spot {
                 anyhow::bail!("Index prices not available for Spot instruments");
             }
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_subscribe = false;
             self.ticker_subs.rcu(|m| {
                 let entry = m.entry(instrument_id).or_default();
@@ -1553,11 +1530,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1574,20 +1547,15 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_bars(&mut self, cmd: SubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
-            let instrument_id = bar_type.instrument_id();
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            ensure_supported_live_bar_price_type(bar_type)?;
 
+            let instrument_id = bar_type.instrument_id();
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
             if product_type == BybitProductType::Option {
                 anyhow::bail!("Bybit does not support kline/bar data for options");
             }
 
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.spawn_ws(
                 async move {
                     ws.subscribe_bars(bar_type)
@@ -1620,10 +1588,7 @@ impl DataClient for BybitDataClient {
 
         let product_type = liquidation_product_type(instrument_id)?;
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         // A failed subscribe may have removed the entry and released its reference already
         if !remove_owned_liquidation_sub(&self.liquidation_subs, instrument_id, &subscription) {
@@ -1644,22 +1609,16 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             let Some(depth) = self.book_depths.load().get(&instrument_id).copied() else {
                 return Ok(());
             };
 
+            let ws = ws.clone();
             self.book_depths.remove(&instrument_id);
             self.book_sync.remove(instrument_id);
-
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_orderbook(instrument_id, depth)
@@ -1681,17 +1640,10 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.trade_subs.remove(&instrument_id);
-
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_trades(instrument_id)
@@ -1707,10 +1659,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_funding_rates(&mut self, cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1727,11 +1678,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1748,10 +1695,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_mark_prices(&mut self, cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1768,11 +1714,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1789,10 +1731,9 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
+            let ws = self.get_ws_client_for_product(product_type)?;
             let mut should_unsubscribe = false;
             self.ticker_subs.rcu(|m| {
                 if let Some(entry) = m.get_mut(&instrument_id) {
@@ -1809,11 +1750,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -1830,16 +1767,12 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_bars(&mut self, cmd: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&cmd.bar_types, |bar_type| {
+            ensure_supported_live_bar_price_type(bar_type)?;
+
             let instrument_id = bar_type.instrument_id();
-            let product_type = self
-                .get_product_type_for_instrument(instrument_id)
-                .unwrap_or(BybitProductType::Linear);
+            let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-            let ws = self
-                .get_ws_client_for_product(product_type)
-                .context("no WebSocket client for product type")?
-                .clone();
-
+            let ws = self.get_ws_client_for_product(product_type)?.clone();
             self.spawn_ws(
                 async move {
                     ws.unsubscribe_bars(bar_type)
@@ -1855,6 +1788,10 @@ impl DataClient for BybitDataClient {
 
     fn subscribe_option_greeks(&mut self, cmd: SubscribeOptionGreeks) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
+                .unwrap_or(BybitProductType::Option);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             self.option_greeks_subs.insert(instrument_id);
 
             let mut should_subscribe = false;
@@ -1865,15 +1802,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_subscribe {
-                let product_type = self
-                    .get_product_type_for_instrument(instrument_id)
-                    .unwrap_or(BybitProductType::Option);
-
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.subscribe_ticker(instrument_id)
@@ -1890,6 +1819,10 @@ impl DataClient for BybitDataClient {
 
     fn unsubscribe_option_greeks(&mut self, cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let product_type = BybitProductType::from_suffix(instrument_id.symbol.as_str())
+                .unwrap_or(BybitProductType::Option);
+            let ws = self.get_ws_client_for_product(product_type)?;
+
             self.option_greeks_subs.remove(&instrument_id);
 
             let mut should_unsubscribe = false;
@@ -1908,15 +1841,7 @@ impl DataClient for BybitDataClient {
             });
 
             if should_unsubscribe {
-                let product_type = self
-                    .get_product_type_for_instrument(instrument_id)
-                    .unwrap_or(BybitProductType::Option);
-
-                let ws = self
-                    .get_ws_client_for_product(product_type)
-                    .context("no WebSocket client for product type")?
-                    .clone();
-
+                let ws = ws.clone();
                 self.spawn_ws(
                     async move {
                         ws.unsubscribe_ticker(instrument_id)
@@ -2272,6 +2197,7 @@ impl DataClient for BybitDataClient {
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
+        ensure_supported_historical_bar_price_type(bar_type)?;
 
         let http = self.http_client.clone();
         let bars_timestamp_on_close = self.config.bars_timestamp_on_close;
@@ -2492,14 +2418,9 @@ fn option_chain_reference_price(tickers: &[BybitTickerOption]) -> anyhow::Result
 
 impl BybitDataClient {
     fn subscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let product_type = self
-            .get_product_type_for_instrument(instrument_id)
-            .unwrap_or(BybitProductType::Linear);
+        let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2561,14 +2482,9 @@ impl BybitDataClient {
     }
 
     fn unsubscribe_quotes_member(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let product_type = self
-            .get_product_type_for_instrument(instrument_id)
-            .unwrap_or(BybitProductType::Linear);
+        let product_type = Self::get_product_type_for_instrument(instrument_id);
 
-        let ws = self
-            .get_ws_client_for_product(product_type)
-            .context("no WebSocket client for product type")?
-            .clone();
+        let ws = self.get_ws_client_for_product(product_type)?.clone();
 
         if product_type == BybitProductType::Option {
             self.last_quotes.remove(&instrument_id);
@@ -2635,9 +2551,10 @@ pub(crate) mod tests {
         messages::{
             DataEvent,
             data::{
-                SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates, SubscribeQuotes,
-                SubscriptionError, UnsubscribeBookDeltas, UnsubscribeCustomData,
-                UnsubscribeFundingRates, UnsubscribeQuotes,
+                SubscribeBars, SubscribeBookDeltas, SubscribeCustomData, SubscribeFundingRates,
+                SubscribeQuotes, SubscribeTrades, SubscriptionError, UnsubscribeBars,
+                UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeFundingRates,
+                UnsubscribeQuotes, UnsubscribeTrades,
             },
         },
         testing::wait_until_async,
@@ -2660,11 +2577,12 @@ pub(crate) mod tests {
     #[cfg(feature = "python")]
     use pyo3::types::{PyAnyMethods, PyDictMethods};
     use rstest::rstest;
+    use serde_json::{Value, json};
     use ustr::Ustr;
 
     use super::{
-        BybitDataClient, apply_instrument_definitions, handle_orderbook_deltas, handle_ws_message,
-        remove_owned_liquidation_sub, validate_orderbook_depth,
+        BybitDataClient, BybitHttpClient, apply_instrument_definitions, handle_orderbook_deltas,
+        handle_ws_message, remove_owned_liquidation_sub, validate_orderbook_depth,
     };
     use crate::{
         book::{BookSequenceOutcome, sync::BookSyncTracker},
@@ -2694,6 +2612,79 @@ pub(crate) mod tests {
         let instrument = &response.result.list[0];
         let ts = UnixNanos::new(1_700_000_000_000_000_000);
         parse_linear_instrument(instrument, ts, ts).unwrap()
+    }
+
+    #[rstest]
+    #[case::changed(json!({"tags": ["ST"]}), json!({"tags": ["newTag", "ST"]}), true)]
+    #[case::empty_added(json!({}), json!({"tags": []}), true)]
+    #[case::removed(json!({"tags": ["ST"]}), json!({}), true)]
+    #[case::unchanged(
+        json!({"tags": ["ST"], "full_name": "Before"}),
+        json!({"tags": ["ST"], "full_name": "After"}),
+        false,
+    )]
+    #[tokio::test]
+    async fn test_instrument_refresh_publishes_changed_tags(
+        #[case] previous_info: Value,
+        #[case] next_info: Value,
+        #[case] publishes: bool,
+    ) {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let http = BybitHttpClient::new(None, 1, 0, 1000, 10_000, 5_000, None).unwrap();
+        let cache = AtomicMap::new();
+        let base = linear_instrument();
+        let id = base.id();
+        let next_ts = UnixNanos::new(base.ts_init().as_u64() + 1);
+        let next_info: Params = serde_json::from_value(next_info).unwrap();
+        let previous_info: Params = serde_json::from_value(previous_info).unwrap();
+
+        for (ts, info) in [
+            (base.ts_init(), previous_info),
+            (next_ts, next_info.clone()),
+        ] {
+            let mut instrument = base.clone();
+
+            let InstrumentAny::CryptoPerpetual(definition) = &mut instrument else {
+                panic!("expected a linear perpetual instrument");
+            };
+
+            definition.ts_init = ts;
+            definition.info = Some(info);
+            apply_instrument_definitions(&http, &cache, &sender, &[instrument], false);
+        }
+
+        let DataEvent::Data(Data::Instrument(initial)) = events.try_recv().unwrap() else {
+            panic!("expected the initial instrument definition");
+        };
+
+        let refreshed = match events.try_recv() {
+            Ok(DataEvent::Data(Data::Instrument(instrument))) => Some(instrument),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+            other => panic!("unexpected refresh event: {other:?}"),
+        };
+
+        assert_eq!(initial.id(), id);
+        assert_eq!(
+            refreshed.as_deref().map(|definition| (
+                definition.id(),
+                definition.ts_init(),
+                definition.info()
+            )),
+            publishes.then_some((id, next_ts, Some(&next_info))),
+        );
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty,
+        );
+
+        for cached in [
+            cache.get_cloned(&id).unwrap(),
+            http.get_instrument(&id.symbol.inner()).unwrap(),
+        ] {
+            assert_eq!(cached.ts_init(), next_ts);
+            assert_eq!(cached.info(), Some(&next_info));
+        }
     }
 
     #[rstest]
@@ -3865,6 +3856,64 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    #[case::subscribe(true)]
+    #[case::unsubscribe(false)]
+    #[tokio::test]
+    async fn test_trade_command_rejects_unconfigured_product_before_dispatch(
+        #[case] subscribe: bool,
+    ) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Linear],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("BTCUSD-INVERSE.BYBIT");
+        let ws = client
+            .get_ws_client_for_product(BybitProductType::Linear)
+            .unwrap()
+            .clone();
+
+        let result = if subscribe {
+            client.subscribe_trades(SubscribeTrades::new(
+                instrument_id,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        } else {
+            client.trade_subs.insert(instrument_id);
+            ws.trade_subs().insert(instrument_id);
+            client.unsubscribe_trades(&UnsubscribeTrades::new(
+                instrument_id,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+        };
+
+        assert_eq!(
+            result.unwrap_err().root_cause().to_string(),
+            "No Bybit WebSocket client configured for Inverse",
+        );
+        assert!(client.command_tasks.is_empty());
+        assert_eq!(client.trade_subs.contains(&instrument_id), !subscribe);
+        assert_eq!(ws.trade_subs().contains(&instrument_id), !subscribe);
+    }
+
+    #[rstest]
     fn test_handle_orderbook_message_no_sub_no_event() {
         let instrument = linear_instrument();
         let instruments = build_instruments(&[instrument]);
@@ -4059,6 +4108,86 @@ pub(crate) mod tests {
 
         let subs = client.ticker_subs.get_cloned(&instrument_id).unwrap();
         assert!(subs.contains("funding"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_bar_subscription_rejects_before_dispatch() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(sender);
+        let mut client =
+            BybitDataClient::new(*BYBIT_CLIENT_ID, BybitDataClientConfig::default()).unwrap();
+        let bar_type = BarType::from("BTCUSDT-LINEAR.BYBIT-1-MINUTE-INDEX-EXTERNAL");
+
+        let subscribe = SubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let unsubscribe = UnsubscribeBars::new(
+            bar_type,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let reason = "Invalid bar type: Bybit bars only support LAST price type, received INDEX";
+
+        assert_eq!(
+            client.subscribe_bars(subscribe).unwrap_err().to_string(),
+            reason
+        );
+        assert_eq!(
+            client
+                .unsubscribe_bars(&unsubscribe)
+                .unwrap_err()
+                .to_string(),
+            reason
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_subscribe_funding_rates_rejects_unconfigured_product_without_recording_intent() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_data_event_sender(tx);
+
+        let mut client = BybitDataClient::new(
+            *BYBIT_CLIENT_ID,
+            BybitDataClientConfig {
+                product_types: vec![BybitProductType::Linear],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let instrument_id = InstrumentId::from("BTCUSD-INVERSE.BYBIT");
+
+        let command = SubscribeFundingRates::new(
+            instrument_id,
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+
+        let error = client.subscribe_funding_rates(command).unwrap_err();
+
+        assert_eq!(
+            error.root_cause().to_string(),
+            "No Bybit WebSocket client configured for Inverse",
+        );
+        assert!(!client.ticker_subs.contains_key(&instrument_id));
     }
 
     #[tokio::test]

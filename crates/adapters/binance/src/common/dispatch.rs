@@ -17,7 +17,7 @@
 //!
 //! Orders submitted through this client and active local orders restored from the cache have their
 //! identity registered in [`WsDispatchState`]. User data stream messages route by registered identity:
-//! - Tracked orders produce typed order events (OrderAccepted, OrderFilled, etc.).
+//! - Tracked orders produce typed order events (`OrderAccepted`, `OrderFilled`, etc.).
 //! - Untracked orders fall back to execution reports for reconciliation.
 //!
 //! Tracked terminal orders retain bounded replay evidence: order status reports are suppressed,
@@ -276,7 +276,7 @@ impl WsDispatchState {
             || self.emitted_accepted.lock().contains(cid)
     }
 
-    /// Marks an order as having emitted an OrderAccepted event.
+    /// Marks an order as having emitted an `OrderAccepted` event.
     pub fn insert_accepted(&self, cid: ClientOrderId) {
         if let Some(mut order) = self.orders_restored.get_mut(&cid) {
             order.accepted = true;
@@ -413,6 +413,12 @@ impl WsDispatchState {
         self.algo_order_ids
             .get(cid)
             .and_then(|ids| (ids.current != ids.algo).then_some(ids.current))
+    }
+
+    pub(crate) fn current_venue_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
+        self.order_updates
+            .get(cid)
+            .map(|binding| binding.current.venue_order_id)
     }
 
     /// Returns `None` for a superseded venue order ID.
@@ -823,7 +829,7 @@ struct OrderBinding {
     superseded: Vec<VenueOrderId>,
 }
 
-/// Synthesizes and emits OrderAccepted if one has not yet been emitted.
+/// Synthesizes and emits `OrderAccepted` if one has not yet been emitted.
 ///
 /// Handles fast-filling orders that skip the New state on Binance.
 pub fn ensure_accepted_emitted(
